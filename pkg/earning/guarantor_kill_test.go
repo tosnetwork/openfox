@@ -298,6 +298,7 @@ func (process *guarantorKillProcess) drive(t *testing.T, fixture guarantorKillFi
 	recordActivation := func(activation guarantor.AuthorizedCoverageActivationEvidenceV1) {
 		results["activation"], _ = guarantor.CoverageActivationEvidenceDigestV1(activation)
 		results["activation writer generation"] = strconv.FormatUint(activation.Body.WriterGeneration, 10)
+		results["activation admitted at"] = strconv.FormatUint(activation.Body.ActivatedAtUnix, 10)
 	}
 	// Only the process's last step goes through the coordinator. What the
 	// steps before it returned is what the journal holds of them, committed
@@ -338,7 +339,7 @@ func (process *guarantorKillProcess) drive(t *testing.T, fixture guarantorKillFi
 			recordOffer(issued)
 		},
 		"accept": func() {
-			receivedAt := at(time.Minute)
+			receivedAt := at(30 * time.Second)
 			keys := map[string]ed25519.PrivateKey{
 				"agent:covered": fixture.coveredKey, "agent:guarantor": fixture.guarantorKey,
 			}
@@ -349,8 +350,8 @@ func (process *guarantorKillProcess) drive(t *testing.T, fixture guarantorKillFi
 			// The covered party signed its request once; a later process
 			// receives the same request at its own time.
 			request := signGuarantorTestAcceptance(t, fixture.agreement, offer, "agent:covered", keys, profile,
-				fixture.underlyingResolver, fixture.agreementVerifier, fixture.now.Add(time.Minute),
-				fixture.now.Add(4*time.Minute))
+				fixture.underlyingResolver, fixture.agreementVerifier, fixture.now.Add(30*time.Second),
+				time.Unix(int64(fixture.issueInput.Terms.CoverageStartsAtUnix), 0))
 			receipt, resolution, err := coordinator.AcceptCoverage(ctx, GuarantorAcceptCoverageInput{
 				Offer: offer, Request: request, CoverageObligationID: "obligation:coverage",
 				ReceivedAtUnix: uint64(receivedAt.Unix()),
@@ -361,7 +362,7 @@ func (process *guarantorKillProcess) drive(t *testing.T, fixture guarantorKillFi
 			recordAcceptance(receipt)
 		},
 		"activate": func() {
-			activatedAt := at(2 * time.Minute)
+			activatedAt := at(90 * time.Second)
 			underlying := fixture.underlying
 			predicate := underlying.AuthorizationPredicates[0]
 			accepted, err := commerce.SignAgreementAcceptance(commerce.AgreementAcceptanceBody{
@@ -541,10 +542,9 @@ type guarantorKillPoint struct {
 	// leavesTemporary is set when the kill leaves the temporary file of an
 	// interrupted document write in the journal directory.
 	leavesTemporary bool
-	// receivedWhenLogged is set for a claim killed after its ingress log entry
-	// and before its ingress plan: the resuming process authorizes the claim
-	// itself, but the claim was received when the entry says, the killed
-	// process's time, so no uninterrupted run returns its receipts. They are
+	// receivedWhenLogged is set for an activation or claim killed after its
+	// admission log and before its plan. The new writer authorizes the action
+	// at the logged instant; a fresh uninterrupted reference has no old log. They are
 	// checked for that time and the resuming process's writer generation.
 	receivedWhenLogged bool
 	// ingressFixed is set for a claim killed with its ingress prepared: the
@@ -582,7 +582,7 @@ var guarantorKillPoints = []guarantorKillPoint{
 	{"accept: authority terminal, before the journal commit", 1, "after-terminal:1", 1, false, false, false},
 	{"accept: authority terminal, inside the commit's document write", 1, "during-write:3", 1, true, false, false},
 	{"accept: journal commit made, before the receipt is returned", 1, "after-write:3", 1, false, false, false},
-	{"activate: admission logged, its plan not stored", 2, "after-write:1", 2, false, false, false},
+	{"activate: admission logged, its plan not stored", 2, "after-write:1", 2, false, true, false},
 	{"activate: authority terminal, before the journal commit", 2, "after-terminal:1", 1, false, false, false},
 	{"activate: journal commit made, before the evidence is returned", 2, "after-write:4", 1, false, false, false},
 	{"claim: ingress logged, its plan not stored", 3, "after-write:1", 2, false, true, false},
@@ -750,7 +750,21 @@ func TestGuarantorCoordinatorResumesAfterBeingKilled(t *testing.T) {
 			run(t, directory, point.step+3, point.step+1, "", guarantorKillResumeLater(point.authorizer))
 			resumed := results(t, directory)
 			want := reference(t, point.step, point.authorizer)
-			if point.receivedWhenLogged {
+			if point.receivedWhenLogged && point.step == 2 {
+				// The admission log owns the activation instant; the new
+				// writer owns its authorization. The fresh reference has no
+				// earlier log entry, so compare those facts separately.
+				originalAt := strconv.FormatInt(now.Add(90*time.Second).Unix(), 10)
+				if resumed["activation admitted at"] != originalAt || resumed["activation"] == "" ||
+					resumed["activation writer generation"] != want["activation writer generation"] {
+					t.Fatalf("activation did not keep its logged time under the resuming writer: %v", resumed)
+				}
+				for name, value := range want {
+					if !strings.HasPrefix(name, "activation") && resumed[name] != value {
+						t.Fatalf("activation recovery changed predecessor %s", name)
+					}
+				}
+			} else if point.receivedWhenLogged {
 				// The claim step runs four minutes after the logical time.
 				killedAt := strconv.FormatInt(now.Add(4*time.Minute).Unix(), 10)
 				for _, name := range []string{"claim ingress writer generation", "claim admission writer generation"} {

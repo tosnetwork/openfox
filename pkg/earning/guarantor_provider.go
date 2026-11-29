@@ -260,9 +260,11 @@ func (coordinator *GuarantorProviderCoordinator) ActivateCoverage(ctx context.Co
 		return guarantor.AuthorizedCoverageActivationEvidenceV1{}, commerce.ActionResolution{}, err
 	}
 	terms := input.Offer.CoverageTerms
-	if input.ActivatedAtUnix < terms.CoverageStartsAtUnix || input.ActivatedAtUnix >= terms.CoverageEndsAtUnix ||
-		(input.PrerequisiteEvidenceSet != nil && guarantor.ValidateCanonicalGuarantorEvidenceSetV1(*input.PrerequisiteEvidenceSet) != nil) {
-		return guarantor.AuthorizedCoverageActivationEvidenceV1{}, commerce.ActionResolution{}, errors.New("Guarantor activation schedule or prerequisite evidence is invalid")
+	if input.PrerequisiteEvidenceSet != nil &&
+		guarantor.ValidateCanonicalGuarantorEvidenceSetV1(*input.PrerequisiteEvidenceSet) != nil {
+		return guarantor.AuthorizedCoverageActivationEvidenceV1{}, commerce.ActionResolution{}, errors.New(
+			"Guarantor activation schedule or prerequisite evidence is invalid",
+		)
 	}
 	underlyingDigest, err := commerce.AgreementBodyDigest(input.UnderlyingAgreement)
 	if err != nil || underlyingDigest != terms.UnderlyingAgreementBodyDigest {
@@ -332,6 +334,12 @@ func (coordinator *GuarantorProviderCoordinator) ActivateCoverage(ctx context.Co
 		input); replayErr != nil || replayed {
 		return committed, committedResolution, replayErr
 	}
+	if input.ActivatedAtUnix < input.AcceptanceReceipt.Body.AcceptedAtUnix ||
+		input.ActivatedAtUnix > terms.CoverageStartsAtUnix {
+		return guarantor.AuthorizedCoverageActivationEvidenceV1{}, commerce.ActionResolution{}, errors.New(
+			"Guarantor activation schedule is invalid",
+		)
+	}
 	if coverage.Record.CoverageStatus != guarantor.CoveragePendingAuthorization ||
 		coverage.Record.ClaimFilingStatus != guarantor.FilingNotOpen {
 		return guarantor.AuthorizedCoverageActivationEvidenceV1{}, commerce.ActionResolution{}, errors.New("Guarantor coverage is not pending activation")
@@ -346,11 +354,6 @@ func (coordinator *GuarantorProviderCoordinator) ActivateCoverage(ctx context.Co
 			"coverage-activation-prerequisites", prerequisiteDigest, agreementDigest, coverage.Record.CoverageObligationID) != nil {
 			return guarantor.AuthorizedCoverageActivationEvidenceV1{}, commerce.ActionResolution{}, errors.New("Guarantor activation prerequisites did not verify")
 		}
-	}
-	rawEligibilityProof, err := coordinator.Eligibility.FreshEligibilityProofSet(ctx, "coverage-activation",
-		[]string{terms.GuarantorAgentID, terms.CoveredPartyAgentID, terms.BeneficiaryAgentID}, activatedAt)
-	if err != nil || len(rawEligibilityProof) == 0 || len(rawEligibilityProof) > 64<<10 {
-		return guarantor.AuthorizedCoverageActivationEvidenceV1{}, commerce.ActionResolution{}, errors.New("fresh Guarantor activation eligibility proof is unavailable")
 	}
 	acceptanceDigest, _ := guarantor.CoverageAcceptanceReceiptDigestV1(input.AcceptanceReceipt)
 	offerDigest, _ := guarantor.FirmOfferDigest(input.Offer)
@@ -417,6 +420,22 @@ func (coordinator *GuarantorProviderCoordinator) ActivateCoverage(ctx context.Co
 		action.ExactRequestDigest, activatedAt)
 	if err != nil {
 		return guarantor.AuthorizedCoverageActivationEvidenceV1{}, commerce.ActionResolution{}, err
+	}
+	// A durable admission may predate this call even when its action plan
+	// was not stored. Receipt, eligibility, plan and stage use that one time.
+	if !guarantorPlanTimeInLease(activationAdmission.ReceivedAtUnix, action, fence) {
+		return guarantor.AuthorizedCoverageActivationEvidenceV1{}, commerce.ActionResolution{}, errors.New(
+			"Guarantor activation admission time is outside its writer lease",
+		)
+	}
+	input.ActivatedAtUnix = activationAdmission.ReceivedAtUnix
+	activatedAt = time.Unix(int64(activationAdmission.ReceivedAtUnix), 0).UTC()
+	rawEligibilityProof, err := coordinator.Eligibility.FreshEligibilityProofSet(ctx, "coverage-activation",
+		[]string{terms.GuarantorAgentID, terms.CoveredPartyAgentID, terms.BeneficiaryAgentID}, activatedAt)
+	if err != nil || len(rawEligibilityProof) == 0 || len(rawEligibilityProof) > 64<<10 {
+		return guarantor.AuthorizedCoverageActivationEvidenceV1{}, commerce.ActionResolution{}, errors.New(
+			"fresh Guarantor activation eligibility proof is unavailable",
+		)
 	}
 	eligibilityProofSet, err := buildGuarantorEligibilityProofSet(rawEligibilityProof, action, acceptanceDigest,
 		[]string{terms.GuarantorAgentID, terms.CoveredPartyAgentID, terms.BeneficiaryAgentID}, "coverage-activation",
@@ -589,7 +608,7 @@ func (coordinator *GuarantorProviderCoordinator) AdmitClaim(ctx context.Context,
 	// repeated after the entry was written, even one that starts again
 	// because its plan never reached the authority, gets the entry it
 	// wrote, and the receipt takes its time from that entry, not from the
-	// call. The stage admission keeps the call's own time, inside its fence.
+	// call. The plan and stage admission use that same time inside the fence.
 	ingressEntry, err := coordinator.Journal.BeginClaimIngressAdmission(ingressLogID, ingressAction.StableActionID,
 		ingressAction.ExactRequestDigest, now)
 	if err != nil {
@@ -598,9 +617,12 @@ func (coordinator *GuarantorProviderCoordinator) AdmitClaim(ctx context.Context,
 	if !validGuarantorUnix(ingressEntry.ReceivedAtUnix) {
 		return GuarantorClaimAdmissionResult{}, errors.New("Guarantor claim ingress log entry has an invalid time")
 	}
+	if !guarantorPlanTimeInLease(ingressEntry.ReceivedAtUnix, ingressAction, fence) {
+		return GuarantorClaimAdmissionResult{}, errors.New("Guarantor claim ingress time is outside its writer lease")
+	}
 	ingressReceivedAt := time.Unix(int64(ingressEntry.ReceivedAtUnix), 0).UTC()
 	ingressResolution, err := coordinator.admitPlannedAction(ingressPlan, ingressAction, ingressFields, canonicalClaim,
-		fence, now)
+		fence, ingressReceivedAt)
 	if err != nil {
 		return GuarantorClaimAdmissionResult{IngressResolution: ingressResolution}, err
 	}
@@ -643,7 +665,7 @@ func (coordinator *GuarantorProviderCoordinator) AdmitClaim(ctx context.Context,
 	}
 	ingressStage, err := coordinator.buildGuarantorStage(coverage.Terms, "claim_submission_ingress",
 		"application/vnd.tos.service.agent-guarantor-claim-ingress-action.v1+cbor", canonicalClaim,
-		ingressAction, ingressResolution, fence, now)
+		ingressAction, ingressResolution, fence, ingressReceivedAt)
 	if err != nil {
 		return GuarantorClaimAdmissionResult{IngressResolution: ingressResolution}, err
 	}

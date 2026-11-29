@@ -331,24 +331,20 @@ const (
 	// and lets its successor deadline pass; the terminal fallback at that
 	// deadline replaces it.
 	guarantorLateCandidateTimesOut
-	// guarantorLateBeforeOrdinaryDeadline admits a disputed decision shortly
-	// before the terminal resolution deadline, so its resolution window is
-	// still open when claim filing closes late; the late-recovery fallback is
-	// admitted at the filing close, before that window ends.
-	guarantorLateBeforeOrdinaryDeadline
+	// guarantorTooLateForOrdinaryDecision tries a disputed decision too near
+	// the terminal deadline; the continuation budget must refuse it.
+	guarantorTooLateForOrdinaryDecision
 	// guarantorCollateralAttested runs a collateral-attested coverage whose
 	// activation carries a signed collateral lock and signed control evidence,
 	// cancels it, and closes it through the initial fallback.
 	guarantorCollateralAttested
 )
 
-// TestGuarantorLateRecoveryIsTriggeredByTheFilingCloseAlone: the late-recovery
-// fallback is refused one second before the late filing close and admitted at
-// it, although the disputed head's own resolution deadline has not passed;
-// the ordinary fallback from the same head is still refused before that
-// deadline.
-func TestGuarantorLateRecoveryIsTriggeredByTheFilingCloseAlone(t *testing.T) {
-	runGuarantorProviderLifecycle(t, guarantorLateBeforeOrdinaryDeadline)
+// TestGuarantorRefusesOrdinaryDecisionThatCannotCloseBeforeTerminalDeadline
+// pins the continuation budget: the old late ordinary-admission scenario is
+// outside the released protocol and must not produce a committed decision.
+func TestGuarantorRefusesOrdinaryDecisionThatCannotCloseBeforeTerminalDeadline(t *testing.T) {
+	runGuarantorProviderLifecycle(t, guarantorTooLateForOrdinaryDecision)
 }
 
 // TestGuarantorLateRecoveryFromAReviewingHeadAfterAnOrdinaryChallenge: an
@@ -621,7 +617,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	agreementExpiresAt := uint64(now.Add(time.Hour).Unix())
 	lateScenario := scenario == guarantorLateRecoveryFallback || scenario == guarantorLateFromDisputedFallback ||
 		scenario == guarantorLateFromReviewingFallback || scenario == guarantorLateCandidateTimesOut ||
-		scenario == guarantorLateBeforeOrdinaryDeadline
+		scenario == guarantorTooLateForOrdinaryDecision
 	// Collateral is locked until the Agreement expires, so the hard-effect
 	// deadline of a collateralized coverage is one reorg window before that.
 	hardEffectDeadline := agreementExpiresAt
@@ -1736,10 +1732,29 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		}
 		coverageClosedAt := now.Add(45 * time.Minute)
 		authority.now = func() time.Time { return coverageClosedAt }
-		closed, err := coordinator.CloseCoverage(ctx, GuarantorCloseCoverageInput{Offer: offer,
-			ActivationEvidence: activation}, fence)
+		portfolioBefore, _, reservationsBefore := authority.Snapshot()
+		closeInput := GuarantorCloseCoverageInput{Offer: offer, ActivationEvidence: activation}
+		pending, closeErr := coordinator.CloseCoverage(ctx, closeInput, fence)
+		portfolioAfter, _, reservationsAfter := authority.Snapshot()
+		if closeErr == nil || !strings.Contains(closeErr.Error(), "exposure release is not due") ||
+			pending.TerminalClaimSet.Body.ReleaseNotBeforeUnix != terms.CollateralTerms.ReleaseNotBeforeUnix ||
+			portfolioBefore != portfolioAfter || !sameJSON(reservationsBefore, reservationsAfter) {
+			t.Fatalf("collateral guard did not retain the reserved portfolio: %v", closeErr)
+		}
+		authority.now = func() time.Time { return coverageClosedAt.Add(time.Second) }
+		_, retryErr := coordinator.CloseCoverage(ctx, closeInput, fence)
+		retryRevision, _, retryReservations := authority.Snapshot()
+		if retryErr == nil || !strings.Contains(retryErr.Error(), "exposure release is not due") ||
+			retryRevision != portfolioBefore || !sameJSON(reservationsBefore, retryReservations) {
+			t.Fatalf("resumed collateral guard did not retain the reserved portfolio: %v", retryErr)
+		}
+		coverageClosedAt = time.Unix(int64(terms.CollateralTerms.ReleaseNotBeforeUnix), 0).Add(time.Second)
+		authority.now = func() time.Time { return coverageClosedAt }
+		restartWriter()
+		closed, err := coordinator.CloseCoverage(ctx, closeInput, fence)
 		if err != nil || closed.CoverageResolution.Body.TerminalState != "closed" {
-			t.Fatalf("close the collateralized coverage: state=%q err=%v", closed.CoverageResolution.Body.TerminalState, err)
+			t.Fatalf("close the collateralized coverage after its guard: state=%q err=%v",
+				closed.CoverageResolution.Body.TerminalState, err)
 		}
 		check.run(t, "closure", func(resolver guarantor.AuthorityKeyResolver) error {
 			return guarantor.VerifyTerminalClaimSetV1(closed.TerminalClaimSet, offer, coordinator.AgreementVerifier,
@@ -1750,6 +1765,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		// so cancellation runs on a second collateralized coverage with its own
 		// lock, on the same logical clock as the first.
 		authority.now = func() time.Time { return now }
+		restartWriter()
 		fence, err = authority.AcquireWriter(ctx, "instance:collateral-cancellation", scope, time.Hour)
 		if err != nil {
 			t.Fatal(err)
@@ -1861,13 +1877,12 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		FullEligibleBenefitAmount: commerce.AtomicAmountV1{Asset: asset, AmountAtomic: "400"}}
 	policyApplicationDigest, _ := guarantor.ClaimDecisionPolicyApplicationDigestV1(policyApplication)
 	disputed := scenario == guarantorNonterminalFallback || scenario == guarantorLateFromDisputedFallback ||
-		scenario == guarantorLateBeforeOrdinaryDeadline
+		scenario == guarantorTooLateForOrdinaryDecision
 	// The decision is made three minutes in and admitted a minute later,
-	// except where its resolution window must still be open at a late filing
-	// close: there it is made and admitted ten seconds before the terminal
-	// resolution deadline.
+	// except for the deliberately too-late case, which must be refused for
+	// insufficient remaining continuation budget.
 	decidedAt, decisionAdmittedAt := now.Add(3*time.Minute), now.Add(4*time.Minute)
-	if scenario == guarantorLateBeforeOrdinaryDeadline {
+	if scenario == guarantorTooLateForOrdinaryDecision {
 		decidedAt = time.Unix(int64(terms.TerminalResolutionDeadlineUnix)-10, 0).UTC()
 		decisionAdmittedAt = decidedAt
 	}
@@ -2218,6 +2233,18 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		Authorizations: []guarantor.ProfileQualifiedObjectAuthorizationV1{decisionAuthorization}}
 	authority.now = func() time.Time { return decisionAdmittedAt }
 	decisionInput := GuarantorAdmitDecisionInput{AgreementDigest: agreementDigest, Decision: decision}
+	if scenario == guarantorTooLateForOrdinaryDecision {
+		_, refusal := coordinator.AdmitClaimDecision(context.Background(), decisionInput, fence)
+		if refusal == nil ||
+			!strings.Contains(refusal.Error(), "leaves no room to close by the terminal resolution deadline") {
+			t.Fatalf("late ordinary decision was not refused for its continuation budget: %v", refusal)
+		}
+		position, readErr := coordinator.coveragePosition(agreementDigest)
+		if readErr != nil || position.DecisionAdmissionReceipts[claimID].Body.SchemaVersion != 0 {
+			t.Fatalf("late ordinary decision was committed: %v", readErr)
+		}
+		return
+	}
 	decisionAdmission := requireCommittedGuarantorReceiptReplays(t, "admitting the claim decision", &coordinator,
 		authority, restartWriter, 1, stopsPrepared, func() (GuarantorDecisionAdmissionResult, error) {
 			return coordinator.AdmitClaimDecision(context.Background(), decisionInput, fence)
@@ -2295,66 +2322,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		if head.ResolutionDueAtUnix == 0 {
 			t.Fatal("disputed decision opened no resolution window")
 		}
-		if scenario == guarantorLateBeforeOrdinaryDeadline {
-			ctx := context.Background()
-			// The writer is acquired one second before the filing close, so the
-			// refusal at that second is the trigger's and not a stale writer's.
-			beforeClose := time.Unix(int64(terms.TerminalResolutionDeadlineUnix)+19, 0).UTC()
-			authority.now = func() time.Time { return beforeClose }
-			lateFence, err := authority.AcquireWriter(ctx, "instance:late-trigger", scope, time.Hour)
-			if err != nil {
-				t.Fatal(err)
-			}
-			closedAt := beforeClose.Add(time.Second)
-			authority.now = func() time.Time { return closedAt }
-			if _, closeErr := coordinator.CloseCoverage(ctx, GuarantorCloseCoverageInput{Offer: offer,
-				ActivationEvidence: activation}, lateFence); closeErr == nil {
-				t.Fatal("coverage closed with a disputed claim")
-			}
-			position, err := coordinator.coveragePosition(agreementDigest)
-			if err != nil {
-				t.Fatal(err)
-			}
-			filing := position.FilingCloseReceipt
-			if filing == nil || filing.Body.ClosedAtUnix != uint64(closedAt.Unix()) ||
-				filing.Body.ClosedAtUnix <= terms.TerminalResolutionDeadlineUnix ||
-				filing.Body.ClosedAtUnix >= head.ResolutionDueAtUnix {
-				t.Fatalf("the late filing close is not inside the disputed head's open resolution window: %#v due=%d",
-					filing, head.ResolutionDueAtUnix)
-			}
-			lateInput := GuarantorAdmitInitialFallbackInput{AgreementDigest: agreementDigest, ClaimID: claimID,
-				LateFilingReceipt: filing}
-			// One second before the filing close the late trigger has not fired.
-			authority.now = func() time.Time { return beforeClose }
-			if _, err := coordinator.AdmitInitialFallbackDecision(ctx, lateInput, lateFence); err == nil ||
-				!strings.Contains(err.Error(), "Guarantor fallback deadline has not elapsed") {
-				t.Fatalf("a late-recovery fallback before its filing close was not refused by its trigger: %v", err)
-			}
-			// The ordinary fallback keeps its own trigger: at the filing close
-			// the head's resolution deadline has not passed.
-			authority.now = func() time.Time { return closedAt }
-			if _, err := coordinator.AdmitInitialFallbackDecision(ctx, GuarantorAdmitInitialFallbackInput{
-				AgreementDigest: agreementDigest, ClaimID: claimID}, lateFence); err == nil ||
-				!strings.Contains(err.Error(), "Guarantor fallback deadline has not elapsed") {
-				t.Fatalf("an ordinary fallback before the head's resolution deadline was not refused: %v", err)
-			}
-			// At the filing close the late-recovery fallback is admitted, with
-			// the head's resolution deadline still ahead.
-			late, err := coordinator.AdmitInitialFallbackDecision(ctx, lateInput, lateFence)
-			if err != nil || late.Receipt.Body.DecisionPath != "late_recovery_terminal_fallback" ||
-				late.Receipt.Body.PriorClaimState != "disputed" ||
-				late.Receipt.Body.FallbackTriggerCutoffUnix != filing.Body.ClosedAtUnix ||
-				late.Receipt.Body.AdmittedAtUnix != filing.Body.ClosedAtUnix ||
-				late.Receipt.Body.AdmittedAtUnix >= head.ResolutionDueAtUnix {
-				t.Fatalf("admit a late-recovery fallback at its filing close, before the head's resolution deadline: "+
-					"resolution=%#v err=%v", late.Resolution, err)
-			}
-			if err := guarantor.VerifyClaimDecisionAdmissionReceiptV1(late.Receipt, terms, coordinator.AgreementVerifier,
-				coordinator.resolverFor(agreementDigest), authority, closedAt); err != nil {
-				t.Fatalf("the late fallback admitted at its filing close is not portable: %v", err)
-			}
-			return
-		}
+
 		if scenario == guarantorLateFromDisputedFallback {
 			// Claim filing closes late while the claim is still disputed; the
 			// late-recovery fallback replaces the disputed head in the journal.

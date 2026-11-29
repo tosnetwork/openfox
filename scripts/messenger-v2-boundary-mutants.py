@@ -94,6 +94,87 @@ CONTROLS = [
         "TestGuarantorProviderIssuesReservedOfferAndLinearizesAcceptance",
         "portfolio release action is not authorized",
     ),
+    (
+        "late-ordinary-decision",
+        "pkg/earning/guarantor_provider_e2e_test.go",
+        "decidedAt = time.Unix(int64(terms.TerminalResolutionDeadlineUnix)-10, 0).UTC()",
+        "decidedAt = now.Add(4 * time.Minute)",
+        "./pkg/earning",
+        "TestGuarantorRefusesOrdinaryDecisionThatCannotCloseBeforeTerminalDeadline",
+        "late ordinary decision was not refused for its continuation budget",
+    ),
+    (
+        "filing-close-revision",
+        "pkg/earning/guarantor_close.go",
+        "filingReceipt.Body.ClosedCoverageRevision",
+        "frozen.Record.CoverageRevision",
+        "./pkg/earning",
+        "TestGuarantorLateRecoveryPathAllowsOneChallengeAndPaysByItsDeadline",
+        "terminal claim set coverage revisions do not follow its filing close",
+    ),
+    (
+        "filing-close-time",
+        "pkg/earning/guarantor_close.go",
+        "filingReceipt.Body.ClosedAtUnix",
+        "uint64(now.Unix())",
+        "./pkg/earning",
+        "TestGuarantorLateRecoveryPathAllowsOneChallengeAndPaysByItsDeadline",
+        "terminal claim set times do not follow its filing close",
+    ),
+    (
+        "collateral-release-time",
+        "pkg/earning/guarantor_close.go",
+        "if position.Terms.CollateralTerms != nil &&",
+        "if false && position.Terms.CollateralTerms != nil &&",
+        "./pkg/earning",
+        "TestGuarantorCollateralAttestedCoverageVerifiesFromTheJournal",
+        "collateral guard did not retain the reserved portfolio",
+    ),
+    (
+        "collateral-fresh-release-guard",
+        "pkg/earning/guarantor_close.go",
+        "if err = requireGuarantorReleaseDue(terminalBody, now); err != nil {",
+        "if err = requireGuarantorReleaseDue(terminalBody, now); false && err != nil {",
+        "./pkg/earning",
+        "TestGuarantorCollateralAttestedCoverageVerifiesFromTheJournal",
+        "collateral guard did not retain the reserved portfolio",
+    ),
+    (
+        "collateral-resumed-release-guard",
+        "pkg/earning/guarantor_close_recovery.go",
+        "if err := requireGuarantorReleaseDue(terminalSet.Body, now); err != nil {",
+        "if err := requireGuarantorReleaseDue(terminalSet.Body, now); false && err != nil {",
+        "./pkg/earning",
+        "TestGuarantorCollateralAttestedCoverageVerifiesFromTheJournal",
+        "resumed collateral guard did not retain the reserved portfolio",
+    ),
+    (
+        "activation-window",
+        "pkg/earning/guarantor_provider.go",
+        "input.ActivatedAtUnix < input.AcceptanceReceipt.Body.AcceptedAtUnix ||",
+        "input.ActivatedAtUnix < terms.CoverageStartsAtUnix ||",
+        "./pkg/earning",
+        "TestGuarantorCoordinatorResumesAfterBeingKilled",
+        "Guarantor activation schedule is invalid",
+    ),
+    (
+        "activation-logged-time",
+        "pkg/earning/guarantor_provider.go",
+        "input.ActivatedAtUnix = activationAdmission.ReceivedAtUnix",
+        "input.ActivatedAtUnix = uint64(activatedAt.Unix())",
+        "./pkg/earning",
+        "TestGuarantorCoordinatorResumesAfterBeingKilled",
+        "activation time differs",
+    ),
+    (
+        "claim-ingress-stage-time",
+        "pkg/earning/guarantor_provider.go",
+        "ingressAction, ingressResolution, fence, ingressReceivedAt)",
+        "ingressAction, ingressResolution, fence, now)",
+        "./pkg/earning",
+        "TestGuarantorCoordinatorResumesAfterBeingKilled",
+        "claim ingress time differs",
+    ),
 ]
 
 
@@ -118,6 +199,12 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     args.logs.mkdir(parents=True, exist_ok=True)
+    labels = [row[0] for row in CONTROLS]
+    if len(labels) != len(set(labels)):
+        raise SystemExit("INVALID: duplicate control labels")
+    for label, relative, before, *_ in CONTROLS:
+        if (root / relative).read_text().count(before) != 1:
+            raise SystemExit(f"INVALID {label}: pattern is not unique")
     baselines = set()
     for label, relative, before, after, package, test, assertion in CONTROLS:
         command = [

@@ -57,20 +57,21 @@ func TestRailRoutingUsesTheVerifiedHintWithoutAnImportedCard(t *testing.T) {
 }
 
 func TestV2RelayFactoryPreservesTheLoopbackBoundary(t *testing.T) {
+	relays := newRailNet(t, 3).urls()
 	public := NodeConfig{RelayURLs: []string{"https://relay-a.invalid", "https://relay-b.invalid"}}
 	dial, err := relayDialerFor(public, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = dial("http://127.0.0.1:18841"); err == nil {
+	if _, err = dial(relays[0]); err == nil {
 		t.Fatal("public deployment accepted a peer loopback relay")
 	}
-	local := NodeConfig{RelayURLs: []string{"http://127.0.0.1:18841", "http://127.0.0.1:18842"}}
+	local := NodeConfig{RelayURLs: relays[:2]}
 	dial, err = relayDialerFor(local, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = dial("http://127.0.0.1:18843"); err != nil {
+	if _, err = dial(relays[2]); err != nil {
 		t.Fatalf("local test relay: %v", err)
 	}
 }

@@ -249,10 +249,10 @@ that a re-run adopts the Agent the configuration names.
    card ([Relay](#relay-any-hosts-end-to-end-encrypted)). It holds nothing
    secret and carries no authority; give it to buyers.
 
-   **Selling through a gateway.** A buyer whose first purchase is quoted by a
-   gateway has no offer file, so it cannot reach a provider that receives
-   only through a relay unless the gateway hands it the provider's key card.
-   The reference gateway does this when its quote profile names a
+   **Selling through a gateway.** The gateway can supply the provider's
+   encryption key card to buyers who have no offer file. Relay sends also
+   require a current V2 reachability hint. The reference gateway adds the
+   card when its quote profile names a
    `provider_key_card_file`: it reads that file for every Quote and serves the
    card next to the Quote package (never inside it). Give `offer` the same
    path with `--gateway-card-out <file>` (it needs `relay_urls`). `offer`
@@ -470,7 +470,7 @@ treated as paused and its error is logged.
 
 1. `openfox earning service init …` with `--allow-provider agent_…` for the
    provider named in the offer file (above).
-2. Buy from the offer file:
+2. For relay-enabled state, stop `serve` first. Buy from the offer file:
 
    ```
    openfox earning service buy --rail-config <file> --offer /…/offer.json --source <archive>
@@ -486,13 +486,14 @@ treated as paused and its error is logged.
    valid now) and its Agent is the Capability's **finalized owner, read from
    chain**, never from the response or the proposal. A card that fails is
    discarded and reported (`buyer.quote_card`); it does not invalidate the
-   Quote. So a first purchase quoted by a gateway can reach a provider that
-   receives only through a relay.
+   Quote. A relay-only provider also needs a current V2 reachability hint.
 
    Before anything is prepared or paid, the buyer requires a route to the
-   provider: a direct peer, a Messenger, or a verified key card of the
-   provider for the relays. Without one the purchase is refused (the task
-   could not be delivered, so the call would only lead to a refund).
+   provider through a direct peer or a verified V2 reachability hint with a
+   matching key card and at least one relay the local client can use. Without
+   one the purchase is refused before payment.
+   The relay client cache keeps up to 64 URLs and evicts its oldest entry
+   when a new client is added. An evicted URL can be used again.
 
    With `--offer` the Quote Proposal package is built locally; it needs no
    provider secret and no signature. The provider Agent is the Capability's
@@ -599,8 +600,9 @@ checks. Optional cards and grants remain inside the signed rail messages.
 without opening the lane, so both work while `serve` holds its writer lock.
 A missing snapshot reports an unserved lane; it does not fabricate healthy
 delivery. `preflight` also checks current finalized identity and relay
-availability. `offer` needs a stopped `serve` to open the lane and issue its
-own card; its refusal names that requirement.
+availability. Stop `serve` before running `offer` or `buy` against the same
+relay-enabled state. Both commands open the single-writer lane. Restart
+`serve` after the command exits to resume delivery.
 
 Re-provision with fresh state. A directory with retired V1 relay keys is
 refused; no state migration is provided. Remove retired `chat` and

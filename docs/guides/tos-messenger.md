@@ -8,8 +8,10 @@ after the daemon has authenticated, decrypted, admitted, and durably staged it.
 Run the separately managed daemon with `transport: agent-packet-relay` and
 `relay_carriage.carrier: builtin`. The channel requires an absolute, clean
 `daemon_config_file` naming a regular 0600 operator profile whose
-`socket_path` matches its runtime socket. It checks the selection and probes
-the runtime before polling; a missing daemon or external carrier is refused.
+`socket_path` matches its runtime socket. The channel checks that the profile
+selects the builtin carrier and probes the socket before polling. The probe
+checks that the daemon responds. Start the daemon with that same profile so
+the running instance uses the builtin carrier.
 Provision the daemon with its own owner CLI or Messenger MCP tools. There is
 no OpenFox chat carrier, chat owner command or rail-through-chat fallback.
 Re-provision fresh state rather than migrating an older carrier.

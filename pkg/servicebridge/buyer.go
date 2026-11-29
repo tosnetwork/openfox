@@ -47,13 +47,10 @@ const (
 
 const purchaseRecordSchema = "tos.openfox.rail-purchase.v1"
 
-// ErrProviderUnreachable reports a purchase refused before anything is paid
-// because the task could not be delivered to the provider: it is not a
-// direct peer, no Messenger is configured, and no verified key card of it
-// is held for the relays (from an offer file or a gateway Quote).
-var ErrProviderUnreachable = errors.New("servicebridge: the provider cannot be reached, so nothing is paid: it is " +
-	"not a direct peer, no Messenger is configured, and no verified key card of it is held (take an offer file, " +
-	"or a Quote from a gateway that serves the provider's card)")
+// ErrProviderUnreachable reports a purchase refused before payment because
+// it has neither a direct peer nor a usable V2 relay route.
+var ErrProviderUnreachable = errors.New("servicebridge: no usable route to the provider, so nothing was paid; " +
+	"configure a direct peer or check the provider's V2 reachability hint, key card and relay URLs")
 
 func terminalPurchase(phase string) bool {
 	switch phase {

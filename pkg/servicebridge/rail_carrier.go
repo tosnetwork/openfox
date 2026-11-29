@@ -154,11 +154,11 @@ func OpenRailCarrier(ctx context.Context, config RailCarrierConfig) (carrier *Ra
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
+	defer func(opened *RailCarrier) {
 		if err != nil {
-			_ = carrier.Close()
+			_ = opened.Close()
 		}
-	}()
+	}(carrier)
 	routing := agentcarrier.ResolverConfig{Directories: config.Directories, Directory: config.Directory}
 	if carrier.routes, err = agentcarrier.OpenResolver(carrier.lane, routing); err != nil {
 		return nil, err
@@ -236,11 +236,11 @@ func openRailLane(ctx context.Context, config RailCarrierConfig) (carrier *RailC
 	if err != nil {
 		return nil, singleWriter(err)
 	}
-	defer func() {
+	defer func(opened *RailCarrier) {
 		if err != nil {
-			_ = carrier.Close()
+			_ = opened.Close()
 		}
-	}()
+	}(carrier)
 	laneConfig.Credentials = carrier.credentials
 	if carrier.lane, err = agentcarrier.Open(ctx, laneConfig); err != nil {
 		return nil, singleWriter(err)
@@ -363,8 +363,20 @@ func (c *RailCarrier) Reaches(ctx context.Context, recipient string) bool {
 	}
 	call, cancel := context.WithTimeout(ctx, 2*agentcarrier.CallTimeout)
 	defer cancel()
-	_, err := c.routes.Resolve(call, recipient, c.contactRoute(call, recipient))
-	return err == nil
+	route, err := c.routes.Resolve(call, recipient, c.contactRoute(call, recipient))
+	if err != nil {
+		return false
+	}
+	record, err := agenttransport.DecodeHintRecord(route.HintRecord)
+	if err != nil {
+		return false
+	}
+	for _, relay := range record.Hint.Relays {
+		if client, err := c.config.Relay(relay); err == nil && client != nil {
+			return call.Err() == nil
+		}
+	}
+	return false
 }
 
 // Send implements PacketTransport. The signed packet is journaled under its

@@ -200,6 +200,11 @@ func (p *preflight) checkTransportFiles() {
 		return
 	}
 	now := uint64(max(p.env.Now().Unix(), 0))
+	if now < delegation.NotBefore {
+		p.addf("relay.transport", CheckFail, "the transport delegation is not valid until %s",
+			time.Unix(int64(delegation.NotBefore), 0).UTC().Format(time.RFC3339))
+		return
+	}
 	if now >= delegation.NotAfter {
 		p.addf("relay.transport", CheckFail, "the transport delegation expired at %s; issue a new one",
 			time.Unix(int64(delegation.NotAfter), 0).UTC().Format(time.RFC3339))

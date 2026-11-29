@@ -634,3 +634,50 @@ func TestAnExpiredOrStaleGrantIsRefusedAndStoresNothing(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidRailDirectoriesReleaseWriterLocks(t *testing.T) {
+	network := newRailNet(t, 2)
+	config := railCarrierConfig(t, network, privateTempDir(t), testSeller)
+	invalid := config
+	invalid.Directories = []string{config.Directories[0], config.Directories[0]}
+	if carrier, err := OpenRailCarrier(context.Background(), invalid); err == nil {
+		carrier.Close()
+		t.Fatal("duplicate directories accepted")
+	}
+	carrier, err := OpenRailCarrier(context.Background(), config)
+	if err != nil {
+		t.Fatalf("valid retry after failed open: %v", err)
+	}
+	t.Cleanup(func() { _ = carrier.Close() })
+}
+
+func TestPaidRouteRequiresAUsableRelayClient(t *testing.T) {
+	ctx := context.Background()
+	network := newRailNet(t, 2)
+	newRelayTestNode(t, network, testSeller)
+	config := railCarrierConfig(t, network, privateTempDir(t), testBuyer)
+	refused := map[string]bool{}
+	config.Relay = func(url string) (agentcarrier.Relay, error) {
+		if refused[url] {
+			return nil, errors.New("local factory refuses this URL")
+		}
+		return network.dialRecorded(url)
+	}
+	carrier, err := OpenRailCarrier(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = carrier.Close() })
+	routed := RoutedTransport{Relay: carrier}
+	if got := routed.Route(ctx, testSeller); got != RouteRelay {
+		t.Fatalf("verified hint fixture: got %s", got)
+	}
+	refused[config.Relays[0]] = true
+	if got := routed.Route(ctx, testSeller); got != RouteRelay {
+		t.Fatalf("a second usable relay should preserve the route: got %s", got)
+	}
+	refused[config.Relays[1]] = true
+	if got := routed.Route(ctx, testSeller); got != RouteNone {
+		t.Fatalf("paid route passed with every relay refused by the local factory: %s", got)
+	}
+}

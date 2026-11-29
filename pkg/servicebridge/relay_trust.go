@@ -318,12 +318,17 @@ func relayDialerFor(config NodeConfig, now func() time.Time) (relayDialer, error
 		now = time.Now
 	}
 	own := ownRelayURLs(config)
+	systemTransport := relayHTTPTransport(nil)
 	var pinnedTransport http.RoundTripper
 	if pinned != nil {
-		pinnedTransport = pinnedRelayTransport(pinned.pool)
+		pinnedTransport = relayHTTPTransport(pinned.pool)
 	}
 	var mutex sync.Mutex
-	clients := map[string]*agentpacketrelay.V2Client{}
+	// Keep a bounded FIFO of clients. Both trust profiles share their own
+	// bounded connection pool, so eviction needs no per-client cleanup.
+	var order [64]string
+	next := 0
+	clients := make(map[string]*agentpacketrelay.V2Client, len(order))
 	return func(base string) (*agentpacketrelay.V2Client, error) {
 		if loopbackRelay(base) && !ownRelaysOnLoopback(config.RelayURLs) {
 			return nil, errors.New("servicebridge: peer loopback relays require an explicitly local relay deployment")
@@ -333,10 +338,7 @@ func relayDialerFor(config NodeConfig, now func() time.Time) (relayDialer, error
 		if client, ok := clients[base]; ok {
 			return client, nil
 		}
-		if len(clients) >= 64 {
-			return nil, errors.New("servicebridge: too many relay clients")
-		}
-		var transport http.RoundTripper
+		var transport http.RoundTripper = systemTransport
 		if pinnedTransport != nil && slices.Contains(own, base) && strings.HasPrefix(base, "https://") {
 			transport = pinnedTransport
 		}
@@ -344,15 +346,17 @@ func relayDialerFor(config NodeConfig, now func() time.Time) (relayDialer, error
 		if err != nil {
 			return nil, errors.New("servicebridge: the relay URL is not a canonical https (or loopback http) base URL")
 		}
+		delete(clients, order[next])
+		order[next] = base
+		next = (next + 1) % len(order)
 		clients[base] = client
 		return client, nil
 	}, nil
 }
 
-// pinnedRelayTransport is the relay client's default transport with the
-// pinned roots: direct connections only (no proxy environment), TLS 1.2 at
-// least, and verification always on.
-func pinnedRelayTransport(roots *x509.CertPool) *http.Transport {
+// relayHTTPTransport uses system roots when roots is nil. Both trust
+// profiles connect directly and require TLS 1.2 or newer for HTTPS.
+func relayHTTPTransport(roots *x509.CertPool) *http.Transport {
 	return &http.Transport{
 		DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},

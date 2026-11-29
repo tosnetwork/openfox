@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -261,7 +262,7 @@ func relayTrustChild(t *testing.T) {
 	relay, peerOnly := startTLSRelay(t, systemCA), startTLSRelay(t, systemCA)
 
 	// The system trust store of this process holds the relay's authority.
-	if err = describeWith(systemDialer(t), relay); err != nil {
+	if err = describeWith(systemDialer(t, relay), relay); err != nil {
 		t.Fatalf("the system trust store does not trust the relay: %v", err)
 	}
 	// Pinned to another authority, the relay is refused although the
@@ -597,14 +598,38 @@ func TestEveryCrashWindowOfARepinLeavesAConfigurationWhosePinMatches(t *testing.
 }
 
 // systemDialer is the dialer of a node without a pinned CA file.
-func systemDialer(t *testing.T) relayDialer {
+func systemDialer(t *testing.T, relay string) relayDialer {
 	t.Helper()
 	dial, err := relayDialerFor(
-		NodeConfig{RelayURLs: []string{"https://127.0.0.1:18841", "https://127.0.0.1:18842"}},
+		NodeConfig{RelayURLs: []string{relay}},
 		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return dial
+}
+
+func TestRelayClientCacheEvictsOldURLs(t *testing.T) {
+	dial, err := relayDialerFor(NodeConfig{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := dial("https://relay-0.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 64; i++ {
+		if _, dialErr := dial(fmt.Sprintf("https://relay-%d.invalid", i)); dialErr != nil {
+			t.Fatalf("valid relay %d refused: %v", i, dialErr)
+		}
+	}
+	again, err := dial("https://relay-0.invalid")
+	if err != nil || first == again {
+		t.Fatalf("evicted relay was not reconstructed: %v", err)
+	}
+	cached, err := dial("https://relay-0.invalid")
+	if err != nil || cached != again {
+		t.Fatalf("reconstructed relay was not cached: %v", err)
+	}
 }

@@ -24,7 +24,7 @@ const maxDirectResponse = 4 << 10
 // logged, and nothing a peer's socket answers is repeated.
 var (
 	ErrNoPacketRoute = errors.New(
-		"servicebridge: no route to the recipient Agent: it is not a direct peer and no Messenger is configured",
+		"servicebridge: no direct peer or usable V2 relay route to the recipient Agent",
 	)
 	ErrDirectSocketInvalid = errors.New(
 		"servicebridge: the direct peer socket is missing, a symbolic link, not a socket, owned by another user " +

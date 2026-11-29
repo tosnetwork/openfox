@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	nativev1 "github.com/tosnetwork/ai/protocol/gen/tos/service/v1"
+	"github.com/tosnetwork/ai/protocol/pkg/agenttransport"
 	"github.com/tosnetwork/ai/protocol/pkg/mldsa44"
 )
 
@@ -136,5 +138,29 @@ func TestPreflightReportsAnUnservedLaneBadTransportFilesAndAPlaintextRelay(t *te
 	f.config.RelayURLs = []string{"http://relay.example", "https://relay.example"}
 	if _, checks = f.run(t); checks["relay.config"].Status != CheckFail {
 		t.Fatalf("a plaintext relay outside loopback: %+v", checks["relay.config"])
+	}
+}
+
+func TestPreflightRejectsTransportBeforeNotBefore(t *testing.T) {
+	f, _ := relayPreflight(t, true)
+	raw, err := os.ReadFile(f.config.TransportDelegationFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delegation, err := agenttransport.DecodeDelegation(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := pfChainNow.Add(time.Hour)
+	delegation.NotBefore = uint64(start.Unix())
+	raw, err = delegation.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, f.config.TransportDelegationFile, raw, 0o600)
+	report, checks := f.run(t)
+	check := checks["relay.transport"]
+	if report.OK || check.Status != CheckFail || !strings.Contains(check.Message, start.UTC().Format(time.RFC3339)) {
+		t.Fatalf("future transport delegation reported as ready: %+v, OK=%v", check, report.OK)
 	}
 }

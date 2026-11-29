@@ -187,7 +187,8 @@ type RoutedTransport struct {
 	Relay  *RailCarrier
 }
 
-// Route names the transport a recipient's packets take.
+// Route chooses a transport for sending. The purchase gate separately
+// requires a successful relay description before the buyer commits funds.
 func (t RoutedTransport) Route(ctx context.Context, recipient string) string {
 	if _, ok := t.Direct.Peers[recipient]; ok {
 		return RouteDirect
@@ -196,6 +197,16 @@ func (t RoutedTransport) Route(ctx context.Context, recipient string) string {
 		return RouteRelay
 	}
 	return RouteNone
+}
+
+func (t RoutedTransport) checkPaidRoute(ctx context.Context, recipient string) error {
+	if _, ok := t.Direct.Peers[recipient]; ok {
+		return nil
+	}
+	if t.Relay == nil {
+		return ErrNoPacketRoute
+	}
+	return t.Relay.checkPaidRoute(ctx, recipient)
 }
 
 // Packet routes.

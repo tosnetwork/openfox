@@ -358,25 +358,41 @@ func (c *RailCarrier) heldLongCard(ctx context.Context, now uint64) (OwnRelayKey
 // Reaches resolves a verified hint before a paid call. The resolver caches
 // fresh routes; card relay lists never become a routing fallback.
 func (c *RailCarrier) Reaches(ctx context.Context, recipient string) bool {
-	if c == nil || c.routes == nil || ctx == nil || ctx.Err() != nil {
+	relays, err := c.resolveRelayURLs(ctx, recipient)
+	if err != nil {
 		return false
+	}
+	for _, relay := range relays {
+		if client, err := c.config.Relay(relay); err == nil && client != nil {
+			return ctx.Err() == nil
+		}
+	}
+	return false
+}
+
+func (c *RailCarrier) checkPaidRoute(ctx context.Context, recipient string) error {
+	relays, err := c.resolveRelayURLs(ctx, recipient)
+	if err != nil {
+		return err
+	}
+	return c.lane.CheckRelayDescriptions(ctx, relays)
+}
+
+func (c *RailCarrier) resolveRelayURLs(ctx context.Context, recipient string) ([]string, error) {
+	if c == nil || c.routes == nil || ctx == nil {
+		return nil, ErrNoPacketRoute
 	}
 	call, cancel := context.WithTimeout(ctx, 2*agentcarrier.CallTimeout)
 	defer cancel()
 	route, err := c.routes.Resolve(call, recipient, c.contactRoute(call, recipient))
 	if err != nil {
-		return false
+		return nil, err
 	}
 	record, err := agenttransport.DecodeHintRecord(route.HintRecord)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	for _, relay := range record.Hint.Relays {
-		if client, err := c.config.Relay(relay); err == nil && client != nil {
-			return call.Err() == nil
-		}
-	}
-	return false
+	return record.Hint.Relays, nil
 }
 
 // Send implements PacketTransport. The signed packet is journaled under its

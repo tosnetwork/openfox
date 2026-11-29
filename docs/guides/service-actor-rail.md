@@ -490,8 +490,10 @@ treated as paused and its error is logged.
 
    Before anything is prepared or paid, the buyer requires a route to the
    provider through a direct peer or a verified V2 reachability hint with a
-   matching key card and at least one relay the local client can use. Without
-   one the purchase is refused before payment.
+   matching key card and at least one relay that returns a valid V2
+   description. Without one the purchase is refused before payment.
+   Each description probe has a five-second timeout. A successful result
+   can be reused for up to one minute.
    The relay client cache keeps up to 64 URLs and evicts its oldest entry
    when a new client is added. An evicted URL can be used again.
 

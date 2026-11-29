@@ -3,6 +3,7 @@ package servicebridge
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -10,11 +11,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tosnetwork/ai/execution/pkg/railgate"
 	"github.com/tosnetwork/ai/protocol/pkg/agentcarrier"
+	"github.com/tosnetwork/ai/protocol/pkg/agentpacketrelay"
 	"github.com/tosnetwork/ai/protocol/pkg/agenttransport"
 	"github.com/tosnetwork/ai/protocol/pkg/railwork"
 )
@@ -679,5 +682,68 @@ func TestPaidRouteRequiresAUsableRelayClient(t *testing.T) {
 	refused[config.Relays[1]] = true
 	if got := routed.Route(ctx, testSeller); got != RouteNone {
 		t.Fatalf("paid route passed with every relay refused by the local factory: %s", got)
+	}
+}
+
+type undescribedRelay struct {
+	agentcarrier.Relay
+	deposits *atomic.Int32
+}
+
+func (r undescribedRelay) Deposit(ctx context.Context, raw, credential []byte, holder ed25519.PrivateKey) error {
+	r.deposits.Add(1)
+	return r.Relay.Deposit(ctx, raw, credential, holder)
+}
+
+func (undescribedRelay) Describe(context.Context) (agentpacketrelay.V2Description, error) {
+	return agentpacketrelay.V2Description{}, errors.New("description refused")
+}
+
+func TestPaidRouteRejectsRelaysThatRefuseDescribe(t *testing.T) {
+	ctx := context.Background()
+	network := newRailNet(t, 2)
+	seller := newRelayTestNode(t, network, testSeller)
+	var deposits atomic.Int32
+	config := railCarrierConfig(t, network, privateTempDir(t), testBuyer)
+	config.Relay = func(url string) (agentcarrier.Relay, error) {
+		relay, err := network.dialRecorded(url)
+		if err != nil {
+			return nil, err
+		}
+		return undescribedRelay{Relay: relay, deposits: &deposits}, nil
+	}
+	carrier, err := OpenRailCarrier(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = carrier.Close() })
+	carrier.Cards.AllowLoopbackRelays(true)
+	if learnErr := carrier.Cards.Learn(ctx, seller.card(), testSeller, ""); learnErr != nil {
+		t.Fatal(learnErr)
+	}
+
+	courier, err := OpenCourier(
+		filepath.Join(privateTempDir(t), "outbox"),
+		testSigner(t, testBuyer),
+		RoutedTransport{Relay: carrier},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = courier.checkPaidRoute(ctx, testSeller)
+	if !errors.Is(err, agentcarrier.ErrUnavailable) {
+		t.Fatalf("payment route accepted relays that refused Describe: %v", err)
+	}
+	for _, url := range network.urls() {
+		if !strings.Contains(err.Error(), url+": description refused") {
+			t.Fatalf("missing diagnostic for %s: %v", url, err)
+		}
+	}
+	if _, err := courier.Deliver(ctx, relayEnvelopeTo(testSeller), markedBody(10)); err == nil ||
+		!strings.Contains(err.Error(), "carrier-unavailable") {
+		t.Fatalf("delivery did not report the same relay failure: %v", err)
+	}
+	if got := deposits.Load(); got != 0 {
+		t.Fatalf("delivery tried %d deposits after Describe failed", got)
 	}
 }

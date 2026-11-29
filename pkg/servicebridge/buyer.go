@@ -389,8 +389,8 @@ func (b *Buyer) Buy(ctx context.Context, capabilityID, version string, archive [
 	}
 	// Nothing is paid for a task that could not be delivered: the call
 	// would only lead to a refund.
-	if route, known := b.config.Courier.Route(ctx, provider); known && route == RouteNone {
-		return PurchaseRecord{}, fmt.Errorf("%w (provider %s)", ErrProviderUnreachable, provider)
+	if routeErr := b.config.Courier.checkPaidRoute(ctx, provider); routeErr != nil {
+		return PurchaseRecord{}, fmt.Errorf("%w (provider %s): %w", ErrProviderUnreachable, provider, routeErr)
 	}
 	costs, err := QuoteCosts(
 		validated.Rail.Price,

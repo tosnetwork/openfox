@@ -422,7 +422,10 @@ func TestInitRefusesARelayCAFileItCannotPinBeforeTouchingAnything(t *testing.T) 
 		"an expired certificate": func(f *setupFixture) { writeFixtureFile(t, f.init.RelayCAFile, expired.pem, 0o600) },
 		"no https relay": func(f *setupFixture) {
 			writeFixtureFile(t, f.init.RelayCAFile, ca.pem, 0o600)
-			f.init.RelayURLs = []string{"http://127.0.0.1:9", "http://127.0.0.1:10"}
+			first, second := httptest.NewServer(nil), httptest.NewServer(nil)
+			t.Cleanup(first.Close)
+			t.Cleanup(second.Close)
+			f.init.RelayURLs = []string{first.URL, second.URL}
 		},
 		"both flags": func(f *setupFixture) {
 			writeFixtureFile(t, f.init.RelayCAFile, ca.pem, 0o600)

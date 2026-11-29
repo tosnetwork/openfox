@@ -25,8 +25,8 @@ CONTROLS = [
     (
         "hint-only-first-contact",
         "pkg/servicebridge/rail_carrier.go",
-        "return call.Err() == nil",
-        "return call.Err() == nil && c.config.Cards.Has(recipient)",
+        "return ctx.Err() == nil",
+        "return ctx.Err() == nil && c.config.Cards.Has(recipient)",
         "./pkg/servicebridge",
         "TestRailRoutingUsesTheVerifiedHintWithoutAnImportedCard",
         "a valid directory hint was not a relay route",
@@ -48,6 +48,15 @@ CONTROLS = [
         "./pkg/servicebridge",
         "TestPaidRouteRequiresAUsableRelayClient",
         "paid route passed with every relay refused by the local factory",
+    ),
+    (
+        "paid-route-description",
+        "pkg/servicebridge/rail_carrier.go",
+        "return c.lane.CheckRelayDescriptions(ctx, relays)",
+        "if len(relays) > 0 { return nil }; return c.lane.CheckRelayDescriptions(ctx, relays)",
+        "./pkg/servicebridge",
+        "TestPaidRouteRejectsRelaysThatRefuseDescribe",
+        "payment route accepted relays that refused Describe",
     ),
     (
         "relay-client-cache-eviction",

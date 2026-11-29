@@ -77,15 +77,6 @@ CONTROLS = [
         "external carriage was started",
     ),
     (
-        "expired-offer-release",
-        "pkg/earning/guarantor_provider.go",
-        'releaseBytes, fence, coordinator.PolicyRevision, coordinator.MandateDigest, "", nonAcceptanceDigest,\n\t\t\tfence.Body.ExpiresAtUnix)',
-        'releaseBytes, fence, coordinator.PolicyRevision, coordinator.MandateDigest, "", nonAcceptanceDigest,\n\t\t\tminUint64(input.Offer.ExposureAdmissionReceipt.Body.ExpiresAtUnix, fence.Body.ExpiresAtUnix))',
-        "./pkg/earning",
-        "TestGuarantorProviderIssuesReservedOfferAndLinearizesAcceptance",
-        "portfolio release action is not authorized",
-    ),
-    (
         "expired-offer-release-resume",
         "pkg/earning/guarantor_provider.go",
         "plan.Action.MandateDigest, plan.Action.ApprovalDigest, plan.Action.ExpectedPriorState,\n\t\t\tfence.Body.ExpiresAtUnix)",

@@ -60,7 +60,7 @@ func TestInitRegistersTheAgentAndWritesAConfigurationThatLoadsStrictly(t *testin
 			Binary: f.init.TOSCTLBinary, SHA256: result.TOSCTLSHA256, ConfigPath: f.init.TOSCTLConfigPath,
 			VaultURLEnv: pfVaultEnvName,
 		},
-		WalletName: fakeWalletName, WalletAddress: fakeWalletAddress, MessengerSocket: f.init.MessengerSocket,
+		WalletName: fakeWalletName, WalletAddress: fakeWalletAddress, DirectPeers: f.init.DirectPeers,
 		ReceiverSocket: filepath.Join(f.init.StateDir, "rail-receiver.sock"),
 	}
 	if !reflect.DeepEqual(config, want) {
@@ -415,14 +415,14 @@ func TestInitKeepsTheSectionsItDoesNotOwnAndWritesABuyerSection(t *testing.T) {
 	f.mustOffer(t)
 	// A re-run that restates neither the buyer nor the transport keeps
 	// both, and the provider section offer wrote.
-	f.init.Buyer, f.init.DirectPeers, f.init.MessengerSocket = nil, nil, ""
+	f.init.Buyer, f.init.DirectPeers = nil, nil
 	f.mustInit(t)
 	config, err := LoadNodeConfig(f.init.RailConfigPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if config.Provider == nil || config.Buyer == nil || config.Buyer.Policy.AllowedProviders[0] != testSeller ||
-		config.DirectPeers[testBuyer] == "" || config.MessengerSocket == "" {
+		config.DirectPeers[testBuyer] == "" {
 		t.Fatalf("a re-run dropped a section: %+v", config)
 	}
 }
@@ -433,7 +433,7 @@ func TestInitKeepsTheSectionsItDoesNotOwnAndWritesABuyerSection(t *testing.T) {
 // does not start until a second run adds the peer, without a second Agent.
 func TestInitWithoutATransportEstablishesTheNodeWhichCannotStartUntilOneIsAdded(t *testing.T) {
 	f := newSetupFixture(t)
-	f.init.MessengerSocket = ""
+	f.init.DirectPeers = nil
 	first := f.mustInit(t)
 	missing := false
 	for _, step := range first.Steps {
@@ -446,7 +446,7 @@ func TestInitWithoutATransportEstablishesTheNodeWhichCannotStartUntilOneIsAdded(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.MessengerSocket != "" || len(config.DirectPeers) != 0 || config.AgentID != first.AgentID {
+	if len(config.DirectPeers) != 0 || config.AgentID != first.AgentID {
 		t.Fatalf("configuration = %+v", config)
 	}
 	if _, err = openPacketTransport(config, nil); err == nil {

@@ -1,6 +1,7 @@
 package servicebridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -82,6 +84,8 @@ func (f FinalizedCapabilityOwners) CapabilityOwner(ctx context.Context, capabili
 	return capability.GetOwnerAgentId(), nil
 }
 
+var peerCardFilePattern = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
+
 // peerCardRecord is one stored peer card. The card itself is public; the
 // record is owner-only like all node state.
 type peerCardRecord struct {
@@ -119,12 +123,8 @@ type PeerCards struct {
 	// allows it; otherwise a verified peer could make this node send
 	// requests to services on its own host.
 	loopback bool
-	// dropRemoved makes a reload forget held cards whose files are gone:
-	// the chat store, whose contacts the owner may remove while `serve`
-	// runs.
-	dropRemoved bool
-	mutex       sync.Mutex
-	cards       map[string][]*peerCard
+	mutex    sync.Mutex
+	cards    map[string][]*peerCard
 }
 
 // AllowLoopbackRelays sets whether peer cards may name loopback relays.
@@ -237,7 +237,7 @@ func readPeerCards(directory string) ([]*peerCard, error) {
 	}
 	var out []*peerCard
 	for _, entry := range entries {
-		if !relayKeyFilePattern.MatchString(entry.Name()) {
+		if !peerCardFilePattern.MatchString(entry.Name()) {
 			continue
 		}
 		var record peerCardRecord
@@ -331,43 +331,6 @@ func (p *PeerCards) keep(card *peerCard) error {
 	return p.storeLocked(card)
 }
 
-// holdsAny reports whether any card of agentID is stored, expired or not:
-// what an admission decision counts as held.
-func (p *PeerCards) holdsAny(agentID string) (bool, error) {
-	if p == nil {
-		return false, errors.New("servicebridge: invalid peer card lookup")
-	}
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-	if err := p.reloadLocked(); err != nil {
-		return false, fmt.Errorf("servicebridge: read the peer card directory: %w", err)
-	}
-	return len(p.cards[agentID]) > 0, nil
-}
-
-// forgetAgent removes every stored card of agentID, file and memory, and
-// reports how many it removed.
-func (p *PeerCards) forgetAgent(agentID string) (int, error) {
-	if p == nil || !agentIDPattern.MatchString(agentID) {
-		return 0, errors.New("servicebridge: invalid peer card removal")
-	}
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-	if err := p.reloadLocked(); err != nil {
-		return 0, fmt.Errorf("servicebridge: read the peer card directory: %w", err)
-	}
-	list := p.cards[agentID]
-	for _, card := range list {
-		if err := p.removeFile(card); err != nil {
-			return 0, err
-		}
-	}
-	delete(p.cards, agentID)
-	return len(list), nil
-}
-
-// verify checks a card against finalized state now: the signature by a
-// controller of the finalized live Agent, the validity window, and, for a
 // Capability-bound card, the Capability's finalized owner.
 func (p *PeerCards) verify(ctx context.Context, card *peerCard) error {
 	packet, err := agentpacket.DecodeJSON(card.JSON)
@@ -519,13 +482,6 @@ func (p *PeerCards) Has(agentID string) bool {
 		}
 		return false
 	}
-	if p.dropRemoved {
-		// A removed contact must not count as held from memory.
-		if err := p.reloadLocked(); err != nil {
-			return false
-		}
-		return held()
-	}
 	if held() {
 		return true
 	}
@@ -548,27 +504,6 @@ func (p *PeerCards) reloadLocked() error {
 	stored, err := readPeerCards(p.directory)
 	if err != nil {
 		return err
-	}
-	if p.dropRemoved {
-		// A card whose file another process removed (`chat contact remove`)
-		// is no longer sealed to here either.
-		files := make(map[string]bool, len(stored))
-		for _, card := range stored {
-			files[peerCardFile(card)] = true
-		}
-		for agent, list := range p.cards {
-			kept := list[:0]
-			for _, held := range list {
-				if files[peerCardFile(held)] {
-					kept = append(kept, held)
-				}
-			}
-			if len(kept) == 0 {
-				delete(p.cards, agent)
-			} else {
-				p.cards[agent] = kept
-			}
-		}
 	}
 	for _, card := range stored {
 		known := false
@@ -763,4 +698,12 @@ func (r *recordingResolver) failed() bool {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	return r.err
+}
+
+// preferCard reports whether card a is preferred over card b for sealing.
+func preferCard(aNotBefore uint64, aKey [32]byte, bNotBefore uint64, bKey [32]byte) bool {
+	if aNotBefore != bNotBefore {
+		return aNotBefore > bNotBefore
+	}
+	return bytes.Compare(aKey[:], bKey[:]) > 0
 }

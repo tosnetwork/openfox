@@ -931,14 +931,11 @@ func offerKeyCard(ctx context.Context, config NodeConfig, env SetupEnv) (OwnRela
 		return OwnRelayKey{}, err
 	}
 	signer.now = env.Now
-	root := filepath.Join(config.StateDir, relayStateDir)
-	if err = ensurePrivateDirectory(root); err != nil {
-		return OwnRelayKey{}, err
-	}
-	keys, err := OpenRelayKeys(filepath.Join(root, relayKeysDir), config.AgentID, config.RelayURLs, signer, env.Now)
+	keys, err := openOfflineRail(ctx, config, signer, env.Now)
 	if err != nil {
 		return OwnRelayKey{}, err
 	}
+	defer keys.Close()
 	now := env.Now().Unix()
 	if now <= 0 {
 		return OwnRelayKey{}, errors.New("servicebridge: the clock is not set")

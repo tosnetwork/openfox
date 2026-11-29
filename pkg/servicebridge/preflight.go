@@ -318,23 +318,7 @@ func RunPreflight(ctx context.Context, configPath string, env PreflightEnv) *Pre
 	p.checkChain()
 	p.checkSigners()
 	p.checkRelay()
-	p.checkLane()
 	return p.report
-}
-
-// checkLane runs the checks of the lane the chat section configures. A
-// section this program registered no lane for fails: `serve` would refuse
-// it.
-func (p *preflight) checkLane() {
-	if p.config.Chat == nil {
-		return
-	}
-	handler := registeredRelayLane()
-	if handler == nil {
-		p.addf("chat.config", CheckFail, "%v", ErrNoRelayLane)
-		return
-	}
-	handler.Preflight(p)
 }
 
 const providerSection = "config.provider section"
@@ -385,11 +369,6 @@ func (p *preflight) checkProviderConfig() {
 		paths["provider.fifo_dir"] = provider.FIFODir
 	}
 	p.executorMode = mode
-	// The Messenger is optional only when direct peers or relays are
-	// configured.
-	if p.config.MessengerSocket != "" || (len(p.config.DirectPeers) == 0 && len(p.config.RelayURLs) == 0) {
-		paths["messenger_socket"] = p.config.MessengerSocket
-	}
 	for name, path := range paths {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 			problems = append(problems, name+" must be an absolute clean path")
@@ -537,26 +516,14 @@ func (p *preflight) checkTransport() {
 		p.addf("transport.peers", CheckFail, "direct_peers names this node's own Agent")
 		return
 	}
-	if err := checkFallbackSocket(p.config.MessengerSocket); err != nil {
-		p.addf("transport.peers", CheckFail, "%v", err)
-		return
-	}
-	rest := "every other recipient goes through the Messenger"
+	rest := "any other recipient has no route and a send to it fails"
 	if len(p.config.RelayURLs) > 0 {
-		rest = "a recipient whose verified key card is held goes through its relays, every other one through " +
-			"the Messenger"
+		rest = "a recipient whose verified key card is held goes through the V2 rail lane; any other recipient " +
+			"has no route and a send to it fails"
 	}
-	if p.config.MessengerSocket == "" {
-		rest = "no Messenger is configured, so any other recipient has no route and a send to it fails"
-		if len(p.config.RelayURLs) > 0 {
-			rest = "a recipient whose verified key card is held goes through its relays; any other recipient has " +
-				"no route and a send to it fails"
-		}
-		if len(p.config.DirectPeers) == 0 && len(p.config.RelayURLs) == 0 {
-			p.addf("transport.peers", CheckFail, "none of messenger_socket, direct_peers or relay_urls is "+
-				"configured: no packet can be sent")
-			return
-		}
+	if len(p.config.DirectPeers) == 0 && len(p.config.RelayURLs) == 0 {
+		p.addf("transport.peers", CheckFail, "neither direct_peers nor relay_urls is configured: no packet can be sent")
+		return
 	}
 	peers := make([]string, 0, len(p.config.DirectPeers))
 	for agent := range p.config.DirectPeers {

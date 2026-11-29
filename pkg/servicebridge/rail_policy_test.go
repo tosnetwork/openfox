@@ -163,7 +163,7 @@ func TestABuyerDiscardsAResultThatFailsAcceptanceAndTakesTheNextDelivery(t *test
 	if err = f.provider.deliver(ctx, f.record(t)); err != nil {
 		t.Fatal(err)
 	}
-	f.buyerN.pollAll()
+	f.buyerN.poll()
 	taken := false
 	for _, message := range f.buyerN.pending() {
 		if message.Kind != FrameResult {

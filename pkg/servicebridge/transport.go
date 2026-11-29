@@ -29,7 +29,7 @@ import (
 const PacketLifetime = 24*time.Hour - 5*time.Minute
 
 // AckPacketLifetime is the fixed lifetime of an acknowledgement packet (a
-// rail result ack, a chat delivery ack). A lost or expired ack costs one
+// rail result ack). A lost or expired ack costs one
 // redelivery of what it acknowledges, which is answered with a fresh ack, so
 // it never needs to wait longer than an online peer's next poll; an hour
 // also outlasts the 1-hour test relays.
@@ -46,10 +46,6 @@ type OutboundPacket struct {
 	JSON             []byte
 	IdempotencyKey   string
 	ExpiresAtUnix    uint64
-	// FrameKind is the relay frame kind a packet of a second lane carries,
-	// journaled with its record so that lane's per-peer caps count kinds
-	// without decoding; zero for a rail packet.
-	FrameKind uint8
 }
 
 // PacketTransport hands one signed Agent Packet to a carrier that delivers
@@ -155,12 +151,12 @@ func OpenCourier(directory string, signer *PacketSigner, transport PacketTranspo
 // packetRouter is a transport that can say which route a recipient's
 // packets take before anything is sent.
 type packetRouter interface {
-	Route(recipient string) string
+	Route(ctx context.Context, recipient string) string
 }
 
 // Route reports the route the courier's transport would take to recipient,
 // and false when the transport cannot tell in advance.
-func (c *Courier) Route(recipient string) (string, bool) {
+func (c *Courier) Route(ctx context.Context, recipient string) (string, bool) {
 	if c == nil {
 		return "", false
 	}
@@ -168,7 +164,7 @@ func (c *Courier) Route(recipient string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return router.Route(recipient), true
+	return router.Route(ctx, recipient), true
 }
 
 // Envelope addresses one rail message.

@@ -16,8 +16,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/tosnetwork/ai/protocol/pkg/agentcarrier"
 	"github.com/tosnetwork/ai/protocol/pkg/agentpacketrelay"
 )
 
@@ -287,45 +289,62 @@ func relayTrustOf(config NodeConfig, base string) string {
 	}
 }
 
-// ownRelayURLs is every relay this node's own cards name: the rail relays
-// and the relays the chat section names. The pinned CA file applies to all
-// of them.
+// ownRelayURLs is every relay this node's own cards and hints name, and the
+// directories it reads hints from. The pinned CA file applies to all of them.
 func ownRelayURLs(config NodeConfig) []string {
 	own := append([]string(nil), config.RelayURLs...)
-	if handler := registeredRelayLane(); config.Chat != nil && handler != nil {
-		for _, relay := range handler.OwnRelays(config) {
-			if !slices.Contains(own, relay) {
-				own = append(own, relay)
-			}
+	for _, directory := range config.RelayDirectories {
+		if !slices.Contains(own, directory) {
+			own = append(own, directory)
 		}
 	}
 	return own
 }
 
-// relayDialerFor opens the relay clients of a configuration. With a
-// pinned CA file, this node's own https relays verify their certificates
-// against that file only; the system trust store is not consulted for
-// them. Every other relay uses the default client.
-func relayDialerFor(config NodeConfig) (relayDialer, error) {
+// relayDialer opens the V2 relay client of one base URL.
+type relayDialer func(base string) (*agentpacketrelay.V2Client, error)
+
+// relayDialerFor opens the V2 relay clients of a configuration, one per base
+// URL. With a pinned CA file, this node's own https relays and directories
+// verify their certificates against that file only; the system trust store
+// is not consulted for them. Every other relay uses the default transport.
+// No client follows redirects or consults a proxy environment.
+func relayDialerFor(config NodeConfig, now func() time.Time) (relayDialer, error) {
 	pinned, err := loadRelayCA(config)
 	if err != nil {
 		return nil, err
 	}
-	if pinned == nil {
-		return dialRelay, nil
+	if now == nil {
+		now = time.Now
 	}
-	transport := pinnedRelayTransport(pinned.pool)
 	own := ownRelayURLs(config)
-	return func(base string) (relayAPI, error) {
-		if !slices.Contains(own, base) || !strings.HasPrefix(base, "https://") {
-			return dialRelay(base)
+	var pinnedTransport http.RoundTripper
+	if pinned != nil {
+		pinnedTransport = pinnedRelayTransport(pinned.pool)
+	}
+	var mutex sync.Mutex
+	clients := map[string]*agentpacketrelay.V2Client{}
+	return func(base string) (*agentpacketrelay.V2Client, error) {
+		if loopbackRelay(base) && !ownRelaysOnLoopback(config.RelayURLs) {
+			return nil, errors.New("servicebridge: peer loopback relays require an explicitly local relay deployment")
 		}
-		client, err := agentpacketrelay.NewClient(agentpacketrelay.ClientConfig{
-			BaseURL: base, Timeout: RelayRequestTimeout, Transport: transport,
-		})
+		mutex.Lock()
+		defer mutex.Unlock()
+		if client, ok := clients[base]; ok {
+			return client, nil
+		}
+		if len(clients) >= 64 {
+			return nil, errors.New("servicebridge: too many relay clients")
+		}
+		var transport http.RoundTripper
+		if pinnedTransport != nil && slices.Contains(own, base) && strings.HasPrefix(base, "https://") {
+			transport = pinnedTransport
+		}
+		client, err := agentpacketrelay.NewV2Client(base, transport, now)
 		if err != nil {
 			return nil, errors.New("servicebridge: the relay URL is not a canonical https (or loopback http) base URL")
 		}
+		clients[base] = client
 		return client, nil
 	}, nil
 }
@@ -338,7 +357,7 @@ func pinnedRelayTransport(roots *x509.CertPool) *http.Transport {
 		DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
 		TLSHandshakeTimeout:    10 * time.Second,
-		ResponseHeaderTimeout:  RelayRequestTimeout,
+		ResponseHeaderTimeout:  agentcarrier.CallTimeout,
 		MaxIdleConns:           16,
 		MaxIdleConnsPerHost:    4,
 		IdleConnTimeout:        90 * time.Second,

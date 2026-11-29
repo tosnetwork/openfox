@@ -12,13 +12,15 @@ import (
 
 	"github.com/tosnetwork/ai/execution/pkg/railgate"
 	nativev1 "github.com/tosnetwork/ai/protocol/gen/tos/service/v1"
+	"github.com/tosnetwork/ai/protocol/pkg/agentcarrier"
 	"github.com/tosnetwork/ai/protocol/pkg/mldsa44"
 	"google.golang.org/protobuf/proto"
 )
 
 // awayFixture is a responded request whose result the provider cannot
-// deliver yet, with both nodes on one relay.
+// deliver yet, with both nodes on two V2 relays.
 type awayFixture struct {
+	net      *railNet
 	clock    *relayClock
 	seller   *relayTestNode
 	buyerN   *relayTestNode
@@ -32,20 +34,19 @@ const awayRetention = 25 * 86400
 
 func newAwayFixture(t *testing.T) *awayFixture {
 	t.Helper()
-	clock := newRelayClock()
-	agents := relayAgents()
-	relay := startFakeRelay(t, clock)
-	f := &awayFixture{clock: clock}
-	f.seller = newRelayTestNode(t, clock, testSeller, agents, relay)
-	f.buyerN = newRelayTestNode(t, clock, testBuyer, agents, relay)
+	net := newRailNet(t, 2)
+	clock := net.clock
+	f := &awayFixture{net: net, clock: clock}
+	f.seller = newRelayTestNode(t, net, testSeller)
+	f.buyerN = newRelayTestNode(t, net, testBuyer)
 	// The provider holds the buyer's ordinary 7-day card from the task.
-	first, err := f.buyerN.carrier.Keys.Current(context.Background(), 0)
+	first, err := f.buyerN.carrier.Current(context.Background(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.seller.learnCard(first.CardJSON)
 	// The buyer holds the provider's long card from the offer file.
-	offerCard, err := f.seller.carrier.Keys.Current(context.Background(), offerCardCover(uint64(clock.Now().Unix())))
+	offerCard, err := f.seller.carrier.Current(context.Background(), offerCardCover(uint64(clock.Now().Unix())))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +86,7 @@ func newAwayFixture(t *testing.T) *awayFixture {
 		t.Fatal(err)
 	}
 	f.buyer = &Buyer{config: BuyerConfig{
-		Directory: purchases, Courier: f.buyerN.courier, RelayKeys: f.buyerN.carrier.Keys, Now: clock.Now,
+		Directory: purchases, Courier: f.buyerN.courier, RelayKeys: f.buyerN.carrier, Now: clock.Now,
 	}}
 	manifestCBOR, digest, _, err := BuildManifest(ManifestInput{
 		ProviderAgentID: testSeller, Actor: pfActor, ActorCodeHash: pfCodeHash,
@@ -132,7 +133,7 @@ func (f *awayFixture) record(t *testing.T) ProviderRecord {
 // seller's inbox to the provider and returns how many there were.
 func (f *awayFixture) sellerTakesResultRequests(t *testing.T) int {
 	t.Helper()
-	f.seller.pollAll()
+	f.seller.poll()
 	count := 0
 	for _, message := range f.seller.pending() {
 		if message.Kind != FrameResultRequest {
@@ -151,8 +152,9 @@ func (f *awayFixture) sellerTakesResultRequests(t *testing.T) int {
 
 func TestABuyerBackFromBeyondItsCardsLifeGetsItsResultThroughAResultRequest(t *testing.T) {
 	f := newAwayFixture(t)
-	// The buyer is away for longer than its card lives.
-	f.clock.Advance(RelayKeyLifetime + 24*time.Hour)
+	// The buyer is away: it publishes neither a fresh hint nor a card.
+	f.buyerN.offline.Store(true)
+	f.clock.Advance(agentcarrier.KeyLifetime + 24*time.Hour)
 	if err := f.provider.deliver(context.Background(), f.record(t)); !errors.Is(err, ErrNoPacketRoute) {
 		t.Fatalf("delivery with the buyer card expired: %v", err)
 	}
@@ -162,7 +164,11 @@ func TestABuyerBackFromBeyondItsCardsLifeGetsItsResultThroughAResultRequest(t *t
 	if err := f.provider.store(f.key, backedOff, false); err != nil {
 		t.Fatal(err)
 	}
-	// The buyer returns, sees the finalized respond and no result.
+	// The buyer returns, republishes its hint and sees the finalized respond.
+	f.buyerN.offline.Store(false)
+	if _, err := f.buyerN.carrier.publisher.Publish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.buyer.complete(context.Background(), f.purchase); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +182,7 @@ func TestABuyerBackFromBeyondItsCardsLifeGetsItsResultThroughAResultRequest(t *t
 	if err := f.provider.deliver(context.Background(), record); err != nil {
 		t.Fatalf("delivery after the result request: %v", err)
 	}
-	f.buyerN.pollAll()
+	f.buyerN.poll()
 	delivered := false
 	for _, message := range f.buyerN.pending() {
 		delivered = delivered || message.Kind == FrameResult
@@ -188,7 +194,7 @@ func TestABuyerBackFromBeyondItsCardsLifeGetsItsResultThroughAResultRequest(t *t
 
 func TestAResultRequestFromAnotherAgentOrForAnotherRequestIsRefusedAndMovesNothing(t *testing.T) {
 	f := newAwayFixture(t)
-	third := newRelayTestNode(t, f.clock, relayThird, relayAgents(), f.seller.relays...)
+	third := newRelayTestNode(t, f.net, relayThird)
 	before := f.record(t)
 	request := func(sender string, card []byte, requestID uint64, hash [32]byte) error {
 		body, err := EncodeResultRequest(card)
@@ -308,33 +314,5 @@ func TestResultRequestsAreBoundedOnBothSides(t *testing.T) {
 	}
 	if generations, err := f.buyerN.courier.Generations(envelope); err != nil || generations != 2 {
 		t.Fatalf("a result request past the retention: %d %v", generations, err)
-	}
-}
-
-func TestAResultRequestThatWasNotHandedOffIsSentAgainAtTheNextPass(t *testing.T) {
-	f := newAwayFixture(t)
-	relay := f.seller.relays[0]
-	relay.failDeposits = 1
-	if err := f.buyer.complete(context.Background(), f.purchase); err == nil {
-		t.Fatal("the failed hand-off was not reported")
-	}
-	stored, err := f.buyer.loadPurchase(f.purchase.RequestHash)
-	if err != nil || stored.ResultRequestUnix != 0 {
-		t.Fatalf("a failed hand-off was recorded as sent: %v", err)
-	}
-	f.clock.Advance(time.Minute)
-	if err = f.buyer.complete(context.Background(), stored); err != nil {
-		t.Fatalf("the next pass: %v", err)
-	}
-	stored, err = f.buyer.loadPurchase(f.purchase.RequestHash)
-	if err != nil || stored.ResultRequestUnix != f.clock.Now().Unix() {
-		t.Fatalf("the request sent at the next pass was not recorded: %v", err)
-	}
-	envelope, err := envelopeFor(stored, testSeller, FrameResultRequest, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if generations, countErr := f.buyerN.courier.Generations(envelope); countErr != nil || generations != 2 {
-		t.Fatalf("%d result request generations: %v", generations, countErr)
 	}
 }

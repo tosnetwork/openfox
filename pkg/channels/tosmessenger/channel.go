@@ -130,6 +130,17 @@ func (c *Channel) Start(ctx context.Context) error {
 	if c.IsRunning() {
 		return nil
 	}
+	if err := checkBuiltinProfile(c.settings.DaemonConfigFile, c.settings.SocketPath); err != nil {
+		return err
+	}
+	if _, err := callLocal(
+		ctx,
+		c.settings.SocketPath,
+		c.timeout,
+		localRequest{Op: "inbox.pending", Limit: 1},
+	); err != nil {
+		return err
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
 	c.SetRunning(true)

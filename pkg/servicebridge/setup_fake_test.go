@@ -703,7 +703,7 @@ func newSetupFixture(t *testing.T) *setupFixture {
 		TOSCTLBinary: filepath.Join(root, "tosctl"), TOSCTLConfigPath: filepath.Join(root, "tosctl-config.json"),
 		VaultURLEnv: pfVaultEnvName, WalletName: fakeWalletName, PacketController: "openfox-packet",
 		RegistryCodeBOC: filepath.Join(root, "registry.boc"), ActorCodeHash: fakeCodeHashActor,
-		MessengerSocket: filepath.Join(root, "messenger.sock"), Yes: true,
+		DirectPeers: map[string]string{testBuyer: filepath.Join(root, "peer.sock")}, Yes: true,
 	}
 	fixture.offer = OfferInput{
 		RailConfigPath: fixture.init.RailConfigPath,

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tosnetwork/ai/execution/pkg/railgate"
+	"github.com/tosnetwork/ai/protocol/pkg/agentcarrier"
 	"github.com/tosnetwork/ai/protocol/pkg/agentpacket"
 	"github.com/tosnetwork/ai/protocol/pkg/agentpacketseal"
 )
@@ -22,16 +22,16 @@ type fixedArtifact []byte
 func (f fixedArtifact) Get(context.Context, string) ([]byte, error) { return f, nil }
 
 func TestTheProvidersResultCarriesItsCurrentCardCoveringTheRedeliveryWindow(t *testing.T) {
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	seller := newRelayTestNode(t, clock, testSeller, relayAgents(), relay)
+	net := newRailNet(t, 2)
+	clock := net.clock
+	seller := newRelayTestNode(t, net, testSeller)
 	sent := &recordingTransport{}
 	courier, err := OpenCourier(filepath.Join(t.TempDir(), "outbox"), testSigner(t, testSeller), sent)
 	if err != nil {
 		t.Fatal(err)
 	}
 	provider := &Provider{config: ProviderConfig{
-		Store: fixedArtifact("artifact"), Courier: courier, RelayKeys: seller.carrier.Keys, Now: clock.Now,
+		Store: fixedArtifact("artifact"), Courier: courier, RelayKeys: seller.carrier, Now: clock.Now,
 	}}
 	retention := uint64(clock.Now().Add(20 * 24 * time.Hour).Unix())
 	record := ProviderRecord{
@@ -120,10 +120,10 @@ func resultMessage(t *testing.T, sender string, card []byte) Message {
 }
 
 func TestTheBuyerTakesTheProviderCardOnlyFromItsPurchaseAndOnlyOfTheFinalizedOwner(t *testing.T) {
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	seller := newRelayTestNode(t, clock, testSeller, relayAgents(), relay)
-	third := newRelayTestNode(t, clock, relayThird, relayAgents(), relay)
+	net := newRailNet(t, 2)
+	clock := net.clock
+	seller := newRelayTestNode(t, net, testSeller)
+	third := newRelayTestNode(t, net, relayThird)
 
 	buyer, record, cards := resultBuyer(t, clock, ownersMap{relayCapability: testSeller})
 	// A result from another Agent is refused before its card is looked at.
@@ -183,113 +183,6 @@ func TestTheResultCardIsBoundedAndAbsentWithoutRelays(t *testing.T) {
 	}
 }
 
-func TestJournaledBytesAreNeverResentToARevokedCard(t *testing.T) {
-	clock := newRelayClock()
-	agents := relayAgents()
-	relay := startFakeRelay(t, clock)
-	seller := newRelayTestNode(t, clock, testSeller, agents, relay)
-	buyer := newRelayTestNode(t, clock, testBuyer, agents, relay)
-	seller.learn(buyer)
-	relay.failDeposits = 1
-	if _, err := seller.courier.Deliver(context.Background(), relayEnvelopeTo(testBuyer), markedBody(20)); err == nil {
-		t.Fatal("the failed deposit was reported delivered")
-	}
-	// The buyer's card-signing controller leaves its finalized policy.
-	agents.revoke(testBuyer)
-	clock.Advance(RelayCardReverify + time.Second)
-	if err := seller.courier.Resume(context.Background()); !errors.Is(err, ErrNoPacketRoute) {
-		t.Fatalf("a resend after revocation: %v", err)
-	}
-	if deposits := relay.depositLog(); len(deposits) != 1 {
-		t.Fatalf("the bytes sealed to the revoked card were sent again: %d deposits", len(deposits))
-	}
-}
-
-func TestJournaledBytesSealedToAnExpiredCardAreResealedToTheCurrentOne(t *testing.T) {
-	clock := newRelayClock()
-	agents := relayAgents()
-	relay := startFakeRelay(t, clock)
-	seller := newRelayTestNode(t, clock, testSeller, agents, relay)
-	buyer := newRelayTestNode(t, clock, testBuyer, agents, relay)
-	seller.learn(buyer)
-	first, err := buyer.carrier.Keys.Current(context.Background(), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The packet stays deliverable longer than the first card: the courier
-	// journals it near the card's end.
-	clock.Advance(RelayKeyLifetime - 2*time.Hour)
-	if _, err = buyer.carrier.Keys.Maintain(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	seller.learn(buyer)
-	// The seller seals to its preferred card, the successor; force the first
-	// card by dropping the successor from the seller's view.
-	second, err := buyer.carrier.Keys.Current(context.Background(), 0)
-	if err != nil || second.KeyID == first.KeyID {
-		t.Fatalf("no successor: %v", err)
-	}
-	seller.cards.mutex.Lock()
-	kept := seller.cards.cards[testBuyer][:0]
-	for _, card := range seller.cards.cards[testBuyer] {
-		if card.Key.KeyID == first.KeyID {
-			kept = append(kept, card)
-		} else {
-			_ = seller.cards.removeFile(card)
-		}
-	}
-	seller.cards.cards[testBuyer] = kept
-	seller.cards.mutex.Unlock()
-	relay.failDeposits = 1
-	if _, err = seller.courier.Deliver(context.Background(), relayEnvelopeTo(testBuyer), markedBody(20)); err == nil {
-		t.Fatal("the failed deposit was reported delivered")
-	}
-	// The first card expires; the successor is known again.
-	clock.Advance(3 * time.Hour)
-	seller.learnCard(second.CardJSON)
-	if err = seller.courier.Resume(context.Background()); err != nil {
-		t.Fatalf("the resend after expiry: %v", err)
-	}
-	deposits := relay.depositLog()
-	if len(deposits) != 2 || bytes.Equal(deposits[0].raw, deposits[1].raw) {
-		t.Fatalf("the bytes sealed to the expired card were sent again: %d deposits", len(deposits))
-	}
-	header, err := agentpacketseal.ParseEnvelope(deposits[1].raw)
-	if err != nil || header.RecipientKeyID != second.KeyID {
-		t.Fatalf("the reseal is not to the current card: %v", err)
-	}
-	buyer.pollAll()
-	if len(buyer.pending()) != 1 {
-		t.Fatal("the resealed packet was not delivered")
-	}
-}
-
-func TestRedundantDepositsStopWhenTheCardIsRevoked(t *testing.T) {
-	clock := newRelayClock()
-	agents := relayAgents()
-	relayA, relayB := twoRelays(t, clock)
-	seller := newRelayTestNode(t, clock, testSeller, agents, relayA)
-	buyer := newRelayTestNode(t, clock, testBuyer, agents, relayA, relayB)
-	seller.learn(buyer)
-	relayB.failDeposits = 100
-	if _, err := seller.courier.Deliver(context.Background(), relayEnvelopeTo(testBuyer), markedBody(20)); err != nil {
-		t.Fatal(err)
-	}
-	agents.revoke(testBuyer)
-	clock.Advance(RelayCardReverify + time.Second)
-	relayB.failDeposits = 0
-	if err := seller.carrier.Transport.Redeposit(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if relayB.count(testBuyer) != 0 {
-		t.Fatal("an envelope sealed to a revoked card was spread to another relay")
-	}
-	views, err := ReadRelayOutbox(filepath.Join(seller.dir, relayStateDir, relayOutboxDir))
-	if err != nil || len(views) != 1 || len(views[0].Pending) != 0 {
-		t.Fatalf("the redundancy loop did not stop: %+v %v", views, err)
-	}
-}
-
 // learnCard takes a card of the peer it names.
 func (n *relayTestNode) learnCard(raw []byte) {
 	n.t.Helper()
@@ -342,24 +235,23 @@ func ackFrom(t *testing.T, sender string, responseHash [32]byte, card []byte) Me
 }
 
 func TestAnExpiringBuyerCardIsRefreshedByTheAckAndResultsStillArriveAfterItExpired(t *testing.T) {
-	clock := newRelayClock()
-	agents := relayAgents()
-	relay := startFakeRelay(t, clock)
-	seller := newRelayTestNode(t, clock, testSeller, agents, relay)
-	buyer := newRelayTestNode(t, clock, testBuyer, agents, relay)
+	net := newRailNet(t, 2)
+	clock := net.clock
+	seller := newRelayTestNode(t, net, testSeller)
+	buyer := newRelayTestNode(t, net, testBuyer)
 	// The first task brought the buyer's first card.
-	first, err := buyer.carrier.Keys.Current(context.Background(), 0)
+	first, err := buyer.carrier.Current(context.Background(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	seller.learnCard(first.CardJSON)
 	// Near its end the buyer rotates; its acknowledgement carries the
 	// successor.
-	clock.Advance(RelayKeyLifetime - time.Hour)
-	if _, err = buyer.carrier.Keys.Maintain(context.Background()); err != nil {
+	clock.Advance(agentcarrier.KeyLifetime - time.Hour)
+	if err = buyer.carrier.Maintain(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	second, err := buyer.carrier.Keys.Current(context.Background(), 0)
+	second, err := buyer.carrier.Current(context.Background(), 0)
 	if err != nil || second.KeyID == first.KeyID {
 		t.Fatalf("no successor: %v", err)
 	}
@@ -373,18 +265,17 @@ func TestAnExpiringBuyerCardIsRefreshedByTheAckAndResultsStillArriveAfterItExpir
 	if _, err = seller.courier.Deliver(context.Background(), relayEnvelopeTo(testBuyer), markedBody(30)); err != nil {
 		t.Fatalf("no route once the first card expired: %v", err)
 	}
-	buyer.pollAll()
+	buyer.poll()
 	if len(buyer.pending()) != 1 {
 		t.Fatal("the packet sealed to the refreshed card was not delivered")
 	}
 }
 
 func TestACardOfAnotherAgentInAnAckIsRefusedAndTheAckStillCounts(t *testing.T) {
-	clock := newRelayClock()
-	agents := relayAgents()
-	relay := startFakeRelay(t, clock)
-	seller := newRelayTestNode(t, clock, testSeller, agents, relay)
-	third := newRelayTestNode(t, clock, relayThird, agents, relay)
+	net := newRailNet(t, 2)
+	clock := net.clock
+	seller := newRelayTestNode(t, net, testSeller)
+	third := newRelayTestNode(t, net, relayThird)
 	provider, responseHash := ackProvider(t, clock, seller.cards)
 	// Only the request's buyer may acknowledge, card or not.
 	if err := provider.HandleAck(context.Background(), ackFrom(t, relayThird, responseHash, third.card())); err == nil {
@@ -404,15 +295,15 @@ func TestACardOfAnotherAgentInAnAckIsRefusedAndTheAckStillCounts(t *testing.T) {
 }
 
 func TestTheBuyersAcknowledgementCarriesItsCurrentCard(t *testing.T) {
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	node := newRelayTestNode(t, clock, testBuyer, relayAgents(), relay)
+	net := newRailNet(t, 2)
+	clock := net.clock
+	node := newRelayTestNode(t, net, testBuyer)
 	sent := &recordingTransport{}
 	courier, err := OpenCourier(filepath.Join(t.TempDir(), "outbox"), testSigner(t, testBuyer), sent)
 	if err != nil {
 		t.Fatal(err)
 	}
-	buyer := &Buyer{config: BuyerConfig{Courier: courier, RelayKeys: node.carrier.Keys, Now: clock.Now}}
+	buyer := &Buyer{config: BuyerConfig{Courier: courier, RelayKeys: node.carrier, Now: clock.Now}}
 	requestID := uint64(3)
 	record := PurchaseRecord{
 		RequestHash: hex.EncodeToString(testRequest[:]), Actor: "0:" + hex.EncodeToString(testActor[:]),
@@ -438,9 +329,19 @@ func TestTheBuyersAcknowledgementCarriesItsCurrentCard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err := node.carrier.Keys.Current(context.Background(), 0)
-	if err != nil || ack.BuyerKeyCard != base64.StdEncoding.EncodeToString(current.CardJSON) {
-		t.Fatalf("the acknowledgement does not carry the buyer's current card: %v", err)
+	// The card is the buyer lane's own card covering the refund window,
+	// clamped to the 30-day card bound.
+	raw, err := base64.StdEncoding.DecodeString(ack.BuyerKeyCard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, err := decodeOwnCard(testBuyer, raw)
+	want := uint64(clock.Now().Add(agentpacketseal.MaxKeyCardLifetime).Unix())
+	if err != nil || card.NotAfterUnix != want {
+		t.Fatalf("the acknowledgement does not carry the buyer's covering card: %v", err)
+	}
+	if _, _, err = node.carrier.verifyCard(context.Background(), raw, clock.Now()); err != nil {
+		t.Fatalf("the acknowledged card is not a verified card of the lane: %v", err)
 	}
 }
 

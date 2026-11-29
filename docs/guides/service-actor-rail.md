@@ -5,12 +5,13 @@ an inline source archive) on the TOS Service Actor rail. There is no
 negotiation and no demand matching: a purchase starts from a Capability the
 provider published in the Native Registry, takes a Quote and calls the
 provider's Service Actor. The work and its result travel as signed Agent
-Packets through the Messenger; nothing a packet or a gateway says is trusted.
+Packets through the V2 rail lane; nothing a packet or a gateway says is trusted.
 Finalized TOS state is the only authority.
 
 ## Roles and custody
 
-Every key stays in tosctl custody. An OpenFox rail node holds no key material;
+Wallet and packet-signing keys stay in tosctl custody. An OpenFox rail node
+keeps no wallet or packet-signing private key;
 its configuration names the pinned tosctl binary, the tosctl configuration and
 the environment variable that carries the vault URL.
 
@@ -37,7 +38,7 @@ Three things still need other tools:
   with the wallet address and the amount needed when it is missing, inactive
   or short.
 - **A carrier for Agent Packets.** Across hosts that is an Agent Packet Relay
-  (end-to-end encrypted, below) or a `tos-messengerd` daemon per Agent; on one
+  (end-to-end encrypted, below); on one
   host two nodes of one user can use the direct transport instead.
 - **The provider's executor.** The jobs run in a private container runtime
   that only root can reach. The operator installs that runtime and the
@@ -65,16 +66,18 @@ openfox earning service init \
   --global-config /…/global.config.json --network-label tos:global-id:<n> \
   --tosctl /…/tosctl --tosctl-config /…/tosctl-config.json \
   --wallet provider \
-  --registry-code-boc /…/tos-service-native-registry-v1.boc.base64 \
+  --registry-code-boc /…/native-registry.boc.base64 \
   --actor-code-hash tvm-cell-sha256:… \
-  --relay-url https://relay.example          # or --messenger-socket, --direct-peer, below
+  --relay-url https://relay-a.example --relay-url https://relay-b.example \
+  --transport-delegation-file /…/transport-delegation \
+  --transport-seed-file /…/transport-seed
 ```
 
 The transport may be left out of the first run. Two nodes that reach each
 other directly each need the other's Agent id, which only that node's `init`
 produces; so `init` without a transport establishes the node, reports
 `transport: missing`, and `serve`, `buy` and `preflight` refuse until `init`
-is run again with `--direct-peer`, `--relay-url` or `--messenger-socket`. That
+is run again with `--direct-peer` or the V2 relay configuration below. That
 second run sends nothing.
 
 Only choices the owner must make are inputs. Everything else is derived and
@@ -365,7 +368,7 @@ prerequisite did not pass is `unknown` with the prerequisite named.
 | `executor.pin` | (legacy mode) the executor binary is missing or does not hash to its pin |
 | `tosctl.config` | the tosctl configuration is missing or world-accessible |
 | `tosctl.vault_env` | the variable `vault_url_env` names is unset (its value is never printed) |
-| `transport.peers` | reports which transport each configured peer uses; fails when neither `messenger_socket` nor `direct_peers` is set, a direct peer is malformed, or its socket is a symbolic link, not a socket, owned by another user or in a directory group or others can write; warns when a direct peer's socket is absent (that node is not serving) |
+| `transport.peers` | reports which transport each configured peer uses; fails when neither `relay_urls` nor `direct_peers` is set, a direct peer is malformed, or its socket is a symbolic link, not a socket, owned by another user or in a directory group or others can write; warns when a direct peer's socket is absent (that node is not serving) |
 | `containerd.socket` | (legacy mode) the runtime socket is missing, cannot be inspected by this user (a socket in a root-only directory reads as missing to any other user), not a socket, or world-accessible; it is never connected to |
 | `manifest.local` | the manifest is not canonical, or its actor code hash, version or transport differ from the configuration |
 | `rpc.endpoints` | fewer than 3 or more than 8 endpoints, duplicate authorities, plain HTTP off loopback, or a quorum that is not a strict majority |
@@ -527,11 +530,6 @@ The work and its result travel as Agent Packets signed by the sender's packet
 controller. A receiver verifies every packet against the sender's finalized
 Agent state and stores it durably before it answers, whatever carried it.
 
-**Messenger (any hosts).** Each Agent runs a `tos-messengerd` daemon. Its
-delegation's `allowed_outbound_event_classes` must include `agent.packet`, and
-its Agent Packet receiver socket must point at the node's `receiver_socket`.
-Set `messenger_socket` (`init --messenger-socket`).
-
 **Direct (same host, same user).** `init --direct-peer agent_<hex>=<socket>`
 (repeatable) records `direct_peers`: a packet to a listed Agent is posted to
 that node's `receiver_socket` at `/v1/agent-packet`, and a `202` answer means
@@ -542,7 +540,7 @@ trials and single-operator setups on one host**:
 - there is no carrier-level admission or rate limiting;
 - any process of that user can post to the socket. What the receiver trusts is
   the packet's signature against finalized state, exactly as with the
-  Messenger; the inbox's replay handling and bounds apply unchanged.
+  relay; the inbox's replay handling and bounds apply unchanged.
 
 The scope is enforced, not only stated. A send is refused when the socket path
 is a symbolic link or not a socket, when another user owns the socket, when
@@ -551,12 +549,10 @@ on Linux, when the process listening on it runs as another user (the kernel's
 peer credentials of the connection). `preflight` makes the same inspection of
 the path. A redirect is
 not followed, the request and the answer are bounded, and a failed send leaves
-the packet journaled for the next retry as a failed Messenger send does. When
-`direct_peers` is set, `messenger_socket` is optional: a recipient that is
-neither a direct peer nor reachable through a Messenger has no route, and the
-send fails. A node with neither does not start. Delivery across hosts still
-needs the Messenger. `preflight` reports each peer's transport in
-`transport.peers`.
+the packet journaled for the next retry. A recipient must be a direct peer
+or resolve through a verified V2 hint; there is no rail-through-chat fallback.
+A node with neither direct peers nor relays does not start. `preflight`
+reports each configured direct peer in `transport.peers`.
 
 Each node lists the other: the buyer the provider's Agent and receiver socket,
 the provider the buyer's. The Agent ids are in each `init` report and the
@@ -575,16 +571,45 @@ offer file nor a gateway to deliver a task bought with `buy --offer`.
 
 ### Relay (any hosts, end-to-end encrypted)
 
-`init --relay-url <base URL>` (repeatable, at most 4) records `relay_urls`.
-The node then carries packets through Agent Packet Relays
-(`AGENT_PACKET_RELAY_V1` of the protocol specification): store-and-forward
-mailboxes that hold sealed envelopes and nothing else. A packet to a peer
-whose verified encryption key card the node holds is sealed to that card and
-deposited at the relays the card names; every other recipient goes to a
-direct peer or the Messenger as before. A relay URL is `https`, or `http` only
-to `127.0.0.1`, `localhost` or `::1`; it has a lowercase host, no user, query,
-fragment, escape or trailing slash. Anything else is refused by `init`, by
-`preflight` and by the client.
+The rail uses `protocol/pkg/agentcarrier`'s V2 lane. Configure at least two
+`--relay-url` values and at least two `--relay-directory` values; directories
+default to the relay URLs. URLs use HTTPS, except explicit loopback local
+trials. A public deployment refuses a peer's loopback relay. There is no V1
+client, card-list routing fallback or external Messenger carrier in OpenFox.
+
+After establishing the Agent, use the pinned `tosctl` registry tools
+to submit its transport delegation and wait for finality. Supply its exact
+bytes and transport-key seed as `--transport-delegation-file` and
+`--transport-seed-file`: separate, owner-private 0600 files. The finalized
+reader verifies their network, Agent, authorization epoch, delegation digest,
+key, purpose and expiry. Neither file is printed. `init` may be rerun with
+these paths after the Agent exists; an unavailable delegation is a refusal,
+not permission to use another transport.
+
+`serve` owns the rail lane's single-writer lock. It publishes signed hints to
+the directories, resolves first contact from those hints, and journals two
+copies of each packet until its deadline. A held key card alone is not a
+route. Contact credentials learned from a gate-admitted Task, a bound Result
+or an Ack of a delivered result support later contact-mailbox delivery;
+unadmitted packets cannot install credentials. The courier, receiver, rail
+frames and direct sockets retain their existing signature and request-binding
+checks. Optional cards and grants remain inside the signed rail messages.
+
+`serve` writes a bounded status snapshot. `status` and `preflight` read it
+without opening the lane, so both work while `serve` holds its writer lock.
+A missing snapshot reports an unserved lane; it does not fabricate healthy
+delivery. `preflight` also checks current finalized identity and relay
+availability. `offer` needs a stopped `serve` to open the lane and issue its
+own card; its refusal names that requirement.
+
+Re-provision with fresh state. A directory with retired V1 relay keys is
+refused; no state migration is provided. Remove retired `chat` and
+`messenger_socket` configuration fields: the strict decoder rejects them.
+The V2 end-to-end evidence tools live in the ai repository's
+`protocol/e2e/messenger-v2/`; the retired OpenFox V1 relay scripts are removed.
+Local unit and race tests exercise two V2 relays, first-contact hints,
+contact admission, duplicates, restart and the concurrent status readers.
+Those tests are not a claim of completed multi-host live acceptance.
 
 **Relay certificates.** Verification is never turned off, and TLS 1.2 is the
 minimum. By default the node verifies a relay's certificate against the
@@ -603,9 +628,9 @@ point leaves a configuration whose pinned file still matches. With a pin:
   pinned certificates **only**; the system trust store (and `SSL_CERT_FILE`)
   is not consulted for them. One file covers all of them: a node whose
   relays use different authorities lists each in the file;
-- a relay that only a peer's key card names (one not in this node's
+- a relay that only a peer's verified hint names (one not in this node's
   `relay_urls`) is verified against the system trust store, as without a
-  pin. A peer card naming one of this node's own relays uses the pin. Such a
+  pin. A verified hint naming one of this node's own relays uses the pin. Such a
   relay is trusted through the public certificate authority system, so a
   mis-issued certificate for its name can intercept that connection; the
   packets stay end-to-end sealed, so only availability and the metadata a
@@ -620,450 +645,21 @@ A re-run of `init` that names neither `--relay-ca-file` nor
 `--relay-system-roots` drops it. A pin needs at least one https relay. When
 the pinned authority is renewed, run `init` again with the new file.
 
-**What a relay operator can and cannot do.** A relay has no authority and
-never decrypts. It sees the recipient Agent id, the recipient's key id, the
-envelope sizes and counts, the deposit, fetch and acknowledgement times and
-the IP addresses of both sides; listing and download are open, so anyone who
-knows an Agent id learns the same. It never sees the sender Agent, the
-Capability, the Quote or any content. It can drop, delay, reorder, duplicate
-or replay envelopes, refuse service and lie about status codes, which costs
-availability only: the courier retries and redelivers, the durable inbox
-deduplicates, and the Native Execution Gate keeps execution at most once. It
-cannot read a packet (HPKE with the hybrid post-quantum MLKEM768-X25519 KEM),
-forge or alter one (the inner ML-DSA-44 signature is verified against
-finalized state after opening, and the AEAD covers the header), re-address an
-envelope, or delete one without its acknowledgement secret.
+### Chat through the builtin Messenger carrier
 
-**Sending.** The transport seals the exact signed packet JSON (sign, then
-encrypt) under a fresh acknowledgement secret, journals the envelope in
-`state_dir/relay/outbox` **before** the first deposit, and deposits it at the
-card's relays in order, each bounded to 30 seconds. A send is done only when
-one relay answers `200`, `201` or `410`; a retry after an ambiguous answer or
-a restart sends the journaled bytes again, so the relay recognizes them. Before
-journaled bytes are sent again, the card they were sealed to is checked: if it
-was last verified 9 minutes ago or more it is verified again, and if it has
-expired, was revoked or is no longer held, those bytes are never sent again;
-the packet is sealed to the recipient's current valid card under a fresh
-acknowledgement secret (a new envelope id), journaled, and deposited instead.
-Without a valid card the send fails and the courier retries; an envelope one
-relay already accepted is not spread to further relays once its card is
-revoked or expired; once revoked it is withdrawn and the packet sealed again
-(below). The remaining relays are deposited in the background for redundancy. A relay that
-answers `409` holds other bytes under that public envelope id; it is abandoned
-for that envelope, and when no relay accepted and one answered `409` the packet
-is sealed again under a new id, journaled, and the courier retries with it.
+Chat has a separate daemon and state directory. Run `tos-messengerd` with
+`transport: agent-packet-relay` and `relay_carriage.carrier: builtin`, using
+its owner tools to provision the transport delegation and contact
+credentials. OpenFox connects to its runtime API; it neither signs chat
+carrier frames nor exposes a carrier socket. There are no OpenFox chat
+setup, room or owner commands. Use the daemon's owner CLI or Messenger MCP
+server for those operations.
 
-**Expiry and retention.** A packet expires at its business deadline, never
-later than 23 hours 55 minutes after signing:
-- a task at the Accepted Quote's response deadline;
-- a result and a result request at the result's retention end;
-- a result acknowledgement after one hour (a lost one costs one result
-  redelivery, answered with a fresh acknowledgement);
-- a chat delivery acknowledgement after one hour, and a chat evidence request
-  or response after one relay TTL of the peer's chat card.
-
-A message whose deadline has passed is not signed or sent. Each relay keeps
-an envelope at most its advertised `max_ttl_seconds` (1 hour on the project's
-test relays, 3 hours on its production relays, never more than 24 hours). The
-node reads each relay's `GET /v1/relay` description and uses it for an hour
-(a failed read is retried after 5 minutes; a value older than 2 hours, an
-unreadable description and a value outside 1 s to 24 h count as 24 hours).
-
-When an accepted envelope's own expiry is later than the relays keep it, the
-node replaces it at 80 % of the smallest TTL among the card's relays (never
-sooner than 10 minutes): 48 minutes against 1-hour relays, 2 hours 24 minutes
-against 3-hour relays. The replacement is a fresh seal of the same packet
-under a new acknowledgement secret, journaled before its deposit. The old
-envelope is withdrawn once a relay holds the new one. Before replacing, the
-node lists the relays that accepted the envelope: if every listing succeeds
-and none lists it, the recipient took it, and it is not deposited again. When
-no relay of the card has a readable description, nothing is replaced early,
-and the courier's own redelivery carries the message.
-
-The Messenger daemon schedules chat generations from the TTL the carrier
-reports with every `carried` answer (`relay_ttl_seconds`, the smallest of the
-peer card's relays). The 24-envelope per-peer chat cap counts every
-generation whose withdrawal was not confirmed until that envelope expires:
-withdrawals retried after transient failures, and withdrawals that ended in
-a refusal. An unreadable journal file counts as one stored envelope for every
-peer until 24 hours 5 minutes after it was last written. After that, nothing
-it describes can still be stored, so it is moved to `quarantine/` in the same
-directory, reported, and kept for inspection.
-
-**Receiving.** `serve` lists each relay of every key it holds every 15 seconds
-(plus up to 20 % jitter), backing off to 5 minutes on errors and honouring
-`Retry-After`. Each envelope is opened under the key its header names, then
-handed to the same accept path as a Messenger or direct delivery: packet
-decode, recipient check, `agentpacket.Verify` against finalized state, frame
-decode and the durable inbox write. Only after that write is the envelope
-acknowledged, at every relay that listed it. A packet that opens but is
-refused for good (malformed, another recipient, a signer that is not a
-finalized controller) is acknowledged too, so junk sealed to the node's key
-does not hold its quota; the refusal is reported without contents. So is a
-frame the inbox refuses for what it is or for its bounds (a frame conflicting
-with a stored one, the open-message limit): the sender's own redelivery brings
-the message again. An
-unavailable chain or a failing inbox write leaves the envelope for a later
-poll. An envelope that does not open, or that names a key the node does not
-hold, is remembered by relay and envelope id (never by the id alone, so a junk
-copy at one relay never hides the genuine envelope at another) and left to
-expire. An envelope whose listing names a key id the node does not hold is
-remembered without being downloaded: the key id in a listing is the relay's
-unauthenticated word, and a relay that lies about it can only hide that
-envelope, which it could do anyway.
-
-Implementation bounds: the not-again memory and the memory of settled
-envelope ids each hold at most 8,192 entries and forget an entry after its
-listed expiry, at most 24 hours and 5 minutes; evicting one only costs a
-repeated download. At most 8 cards are kept per peer Agent (the least
-preferred is dropped) and at most 1,024 peers; a node holds at most 16 own
-keys.
-
-**Keys.** Each node holds HPKE private keys in `state_dir/relay/keys`, one
-owner-only (`0600`) file per key, written atomically; a key is never printed,
-logged or placed in a report. Each key is published by a **key card**: an
-Agent Packet to the all-zero audience, signed by the node's packet controller
-through tosctl, naming the public key, its validity window and the node's
-relay URLs. A card is valid for 7 days; `serve` issues a successor 48 hours
-before expiry (and whenever `relay_urls` changes) and keeps every private key
-until 24 hours and 5 minutes after its card expired, the longest an envelope
-sealed in time can wait at a relay, then destroys it. A card handed out for a
-request that runs past the 7 days is issued for the full 30 days and handed
-out again for any long request while it still runs at least 15 days, so a node
-holds a few keys at most whatever its requests' deadlines; such a request may
-outlive its card, and the newer card reaches the peer in band. Each
-maintenance pass also picks up and destroys on time keys that `offer` or `buy`
-wrote while `serve` ran, and rewrites the provider's offer file and gateway
-card file whenever the card it carries is no longer the current one (each is
-written independently; a failed rewrite is retried at the next pass).
-
-**How cards travel.** The provider's card is in its offer file; `serve`
-rewrites the offer file when it issues a successor, and the owner hands the
-new file out as before. With `provider.gateway_key_card_file` the gateway also
-serves the current card next to each Quote
-([Selling through a gateway](#provider)); the buyer verifies it exactly like an
-offer-file card. Each result also carries the provider's current card,
-valid until the end of the redelivery window, so a buyer whose offer-file card
-expired during a long request keeps a route back for its acknowledgement. The
-buyer takes it only from a result of one of its own purchases from that
-provider, verifies it like an offer-file card, and records a refused card on
-the purchase (`provider_card_refused`) without refusing the result. The card
-in the offer file is a long one (30 days, reissued once it runs under 15), so
-a buyer that was away longer than a short card lives can still reach the
-provider.
-
-**Asking for a result again.** After the respond is final the buyer has
-nothing else to send until the result arrives, so the provider's copy of the
-buyer's card is not refreshed. A buyer that sees a finalized respond and has
-no result sends a result request carrying its current card (valid to the end
-of the result's retention): at once when it first sees that state, also after
-`serve` restarts, and then at most every 6 hours until the result arrives or
-the retention ends. The provider takes it only from the request's buyer and
-only for a request it has responded to and still retains; it verifies the
-card like a task card, keeps the newest valid one and delivers the result at
-its next pass (at most one such moved delivery every 10 minutes). A result
-request never admits, executes or responds. Anything else is refused and
-changes nothing. A buyer away for longer than the provider card it holds can
-reach the provider only after it takes a newer offer file. The buyer verifies the card against finalized state
-and requires its Agent to be the Capability's **finalized owner, read from
-chain** (never from the offer file) before anything is paid; it seals only to
-a card verified within the last 9 minutes. A peer card that names a relay on a
-loopback host is refused unless this node's own relays are on loopback (a
-single-host test setup), so a verified peer cannot make the node send requests
-to services on its own host. A numeric host must be four canonical decimal
-octets or an IPv6 literal; short, octal, hex and integer forms such as
-`127.1` are refused everywhere, in peer cards and in `--relay-url`. A name
-that resolves to a loopback address through DNS is not caught: the node would
-only POST a ciphertext envelope to, or list and download from, whatever
-answers there, and opens nothing it gets back. The buyer's card travels inside its
-signed and encrypted task; it is chosen to cover the request's response and
-refund deadlines plus a day, and the provider takes it only from a task the
-gate admitted and only when the card's Agent is the task's sender. Each task
-redelivery and each result acknowledgement carries the buyer's then-current
-card again, so a card that would expire before a long response window and
-redelivery horizon end is refreshed in band; the provider takes a card from an
-acknowledgement only when it is from that request's buyer for its result, and
-seals to the newest valid card it holds. A card refused there is noted on the
-provider's record (`detail`) without refusing the acknowledgement. A stale
-offer file may still hand out an older card of the same owner: it is accepted
-as long as it is valid, and of the valid cards the newest is used.
-
-**Revoking a card.** Publishing a new card does not revoke the old one: until
-its expiry a stale offer file can keep handing it out. A compromised offer-card
-key stays sealable for up to 30 days, the offer card's lifetime, unless the
-controller that signed it is removed. Cards are signed by the packet
-controller, so the only early revocation is replacing the packet controller in
-the Agent's finalized policy. Do this when a node's state directory (and so its
-HPKE keys) may have been exposed. The procedure:
-
-1. drain or finish responded requests and claim open buyer refunds before
-   rotating (see the costs below);
-2. create a new controller in the vault (`tosctl agent native-registry
-   new-controller --name <new>`);
-3. build the policy update with `tosctl agent native-registry action --kind
-   update-policy --agent <agent address> --nonce <32-byte hex> --policy <next
-   policy JSON: the new controller with weight 1, purposes 15, thresholds 1>
-   --signer <current packet controller> --counter-signer <new>` (it builds
-   and signs; it sends nothing). The policy file has the shape `init` writes
-   (`threshold`, `recovery_threshold`, `recovery_timelock`, `controllers`
-   with `public_key`, `weight`, `purposes`). Send the signed message from the
-   owner wallet with `tosctl wallet send --from <wallet> --to <agent address>
-   --amount-nanotos 2000000000 --body-boc <body> --yes` and wait until the new
-   policy is finalized. `--amount-nanotos 2000000000` is the value `init` and
-   `offer` attach to registry messages. The registry requires no minimum: the
-   value pays this message's processing (at most about 0.014 TOS at the
-   genesis basechain gas price), and the rest stays in the Agent's registry
-   object; it is not refunded;
-4. re-establish the node with `init` against a **new** state directory and
-   `--packet-controller <new>`, keeping the rail configuration that names the
-   Agent: `init` adopts that Agent ID, sends nothing, and rewrites the
-   configuration with the new controller, key id and state directory. Pass
-   `--messenger-carrier-socket` again, with every other chat flag the node was
-   set up with (`--chat-relay-url`, `--messenger-evidence-dir`,
-   `--messenger-contact-dir`, `--chat-timeout-seconds`): with that flag `init`
-   rebuilds the whole `chat` section, so a flag not passed again is dropped,
-   and `--chat-card-path` and `--chat-carrier-socket` default to the new state
-   directory. Without it the kept section still points into the old
-   directory. Then set the Messenger daemon's `relay_carriage.card_path` and
-   `carry_socket_path` to the new paths. `init` on the existing state directory refuses another
-   packet controller once the registration was sent (`ErrSetupInputChanged`,
-   see above): rotating the packet controller in place is not supported yet
-   (see the known limits below).
-
-What it costs:
-
-- every rail, offer, chat and contact card the old key signed stops working
-  at its next verification. A provider runs `offer` again from the new state
-  directory: it keeps the same Service Actor (its address does not depend on
-  the packet controller: the owner wallet owns the actor and the attestor
-  controller attests), registers a **new** Capability and points the actor's
-  metadata at it; publish the new offer file. Buyers holding the old offer
-  file are refused before paying, since its card no longer verifies. The old
-  Capability stays registered: revoke it (`tosctl agent native-registry
-  action --kind revoke-capability`, signed by the new packet controller, sent
-  from the owner wallet). Peers need new chat contact files;
-- packets already journaled and signed by the old key never verify again. As
-  a provider: a request not yet responded to ends through the timeout refund
-  (the buyer's node sends `expire` and `claim-refund` once the response
-  deadline passes, within the refund claim window); a request already
-  responded to on chain is not refunded, and its result, held only in the old
-  state directory, cannot be redelivered, so finish or drain responded
-  requests before rotating where possible. As a buyer: open purchases are
-  recorded only in the old state directory, so the new node never expires or
-  claims them; for each one, take the actor and request id from the old
-  directory's purchase records and send `tosctl agent service send
-  --operation expire` and then `--operation claim-refund --destination <owner
-  wallet>` (`--address <actor> --request-id <id> --from <owner wallet>`)
-  before its refund claim window closes, or the refund lapses;
-- the new state directory starts without the old one's courier, envelope and
-  purchase journals, inbox and relay keys; the old directory is kept for
-  reference, not run;
-- if the ML-DSA-44 key itself is compromised, the attacker holds the only
-  Agent-control and recovery weight and can race the policy update or start a
-  recovery: that is total identity compromise, as the relay specification
-  (section 11) states, not a card revocation;
-- the attestor controller is separate and is not affected.
-
-**Known limits.** Rotating the packet controller of an established node in
-place (keeping its state directory, journals and keys) is not supported; it is
-a follow-up.
-**Withdrawing envelopes sealed to a revoked card.** The envelope journal
-keeps each envelope's acknowledgement secret and the signed packet (as the
-courier outbox already does), owner-only; neither is ever logged or placed in
-`status`. While an envelope stands at a relay, each background pass checks
-its card (verifying it again once the last check is 9 minutes old). When the
-card is refused before its own expiry (it no longer verifies against
-finalized state, or is no longer held), the sender journals the withdrawal,
-then acknowledges the envelope with its secret at every relay of the card
-that did not answer `409` for it (an ambiguous deposit may have left it
-there). `204` and `404` both mean it is gone, as does any other refusal that
-cannot change (`403`, another `4xx`). Anything else is retried at a later
-pass. In the same pass the packet is sealed to the recipient's current
-valid card under a fresh secret, journaled before its first deposit, and
-deposited at that card's relays by the background loop; if every relay of
-that card answers `409` for it, it is sealed again under a fresh secret,
-journaled, and deposited after the deposit backoff, as the courier does for
-its own sends. Consecutive rounds of `409` at every relay count as failures:
-the backoff doubles from 30 seconds to its 5-minute cap, so a relay refusing
-every id costs one seal per backoff period, at most about 300 a day per
-packet once at the cap. A finalized-state outage (an unreachable chain, an
-unavailable tosctl) is never taken for a revocation: nothing is withdrawn or
-sent until the card's standing is known. Without a valid card
-the packet waits until one is learned or it expires. A packet the recipient
-already took may so arrive twice; the durable inbox deduplicates it. A card
-refused only because it expired is not a revocation: the recipient keeps its
-key long enough to open every envelope sealed in time, so those envelopes
-are left to be fetched. Bounds: at most 16 withdrawal requests per pass over
-the whole journal; at most 4 envelopes still to be withdrawn per packet (past
-that the oldest secret is forgotten and its envelope left to expire). A
-withdrawal entry, with its secret, is deleted once every relay answered, or
-when its envelope expires; the journal record, with every secret in it, is
-deleted when its last envelope and, while it waits for a card, its packet
-expired. `status` lists, per journaled envelope, the envelope ids still to be
-withdrawn and their relays (`withdrawing`) and `awaiting_card`, never a
-secret. A sender that did not keep a secret (a record from before this
-change) leaves its envelopes until they expire, at most 24 hours.
-
-**Status and preflight.** `status` adds `relay`: each relay's polling state
-(last listing, last failure, consecutive failures, next poll), the held keys
-(key id, validity, destruction time; never the key), the peer cards and every
-journaled outgoing envelope with the relays that accepted it, answered `409`
-or are still pending. `preflight` checks `relay.config`, `relay.trust` (the
-trust anchor each relay is verified against; it fails when a pinned CA file
-is unreadable, changed, expired or not yet valid, and warns within 30 days of
-a pinned certificate's expiry), `relay.reachable`
-(each relay described and the mailbox listed), `relay.key` (a key valid now
-for the configured relays), `relay.card` (the own card verifies against
-finalized state) and `relay.peers` (each held peer card verifies).
-
-Setup across two hosts, in order:
-
-1. provider: `init --relay-url <relay>`, then `offer` (the offer file now
-   carries the card), `preflight` and `serve`;
-2. buyer: `init --allow-provider <provider Agent> --relay-url <relay>`, then
-   `serve`, and `buy --offer <file>`.
-
-`scripts/service-front-door-e2e.sh` runs both nodes against a relay when
-`E2E_RELAY_URL` names one. `scripts/service-relay-two-host-e2e.sh` runs the
-sale with the buyer, the provider and the relay daemon in three Linux network
-namespaces with no path between the nodes, the relay serving TLS under a
-certificate authority generated for the run, and the relay stopped and
-restarted twice during the sale.
-
-#### Offer file and task fields
-
-The offer file is a JSON object decoded strictly (unknown fields and trailing
-data are refused, and only version 2 is accepted). Version 2 adds one optional
-member, written after `manifest_cbor_base64`:
-
-- `"relay_key_card_base64"`: standard base64 (RFC 4648 section 4, padded, no
-  line breaks) of the exact signed Agent Packet V1 JSON bytes of the
-  provider's key card packet, at most 16,384 bytes before encoding. It is
-  absent when the provider has no relays. The decoder requires the packet to
-  decode, its sender to be `provider_agent_id`, its recipient the all-zero
-  audience, its Capability the all-zero Capability, no Quote commitment, and
-  its payload a well-formed key card body; whether the card may be sealed to
-  is decided only by the buyer's finalized-state and owner checks. The relay
-  URLs are inside the card, under its signature, and are not repeated.
-
-The task message header (`tos.openfox.rail-task.v1`) gains one optional last
-member, `"buyer_key_card_base64"`, with the same encoding and bound, absent
-when the buyer has no relays. The result message header
-(`tos.openfox.rail-result.v1`) likewise gains one optional last member,
-`"provider_key_card_base64"`: the provider's card, same encoding and bound,
-absent when the provider has no relays. The result acknowledgement header
-(`tos.openfox.rail-result-ack.v1`) gains one optional last member,
-`"buyer_key_card_base64"`, with the same encoding and bound; the
-acknowledgement message bound grows accordingly to 4 + 4,096 + 21,848 bytes.
-The result request is frame kind 4 with message header
-`{"schema":"tos.openfox.rail-result-request.v1"}` plus the optional member
-`"buyer_key_card_base64"` (same encoding and bound) and no body; the request
-it names is the frame's own binding (actor account, request id and request
-hash), and its message bound is that of the acknowledgement. Both are inside the signed packets
-and, over the relay, inside the encryption. Both headers are decoded
-strictly, so a decoder that predates a member refuses a message carrying it.
-
-### Private chat over the relays (Messenger relay carriage)
-
-A node with a `chat` section carries the local Messenger daemon's one-to-one
-chat across hosts through the same relays (`MESSENGER_RELAY_CARRIAGE_V1.md`
-milestone M-R1). The daemon runs with `"transport": "agent-packet-relay"` and
-`contact-files` discovery (see the Messenger `docs/RUNNING.md`); OpenFox signs,
-seals and deposits each relay frame and hands every received frame back to the
-daemon. OpenFox never sees chat plaintext, Messenger keys or session state.
-
-- **Own chat key and card.** The chat lane has its own X-Wing keys
-  (`state_dir/relay/chat-keys`, key files of schema
-  `tos.openfox.relay-chat-key.v1`), its own peer-card store
-  (`relay/chat-peers`) and its own envelope journal (`relay/chat-outbox`). No
-  key serves both lanes: a rail key file is refused in the chat directory and
-  the reverse, and a node holding one key id in both refuses to start.
-- **Purpose at the key.** An envelope that opens under a chat key must be a
-  chat packet (to this Agent, from another Agent, the zero Capability, no
-  Quote, a relay frame as payload); one that opens under a rail key must carry
-  an `OFR1` rail frame. Anything else is refused and relay-acknowledged before
-  any finalized-state read, daemon call or write.
-- **Cards only for admitted peers.** A peer's chat card is stored only when
-  the daemon admitted the frame that carried it (`accepted`, `duplicate` or
-  `held`, or `admitted` for an evidence frame), when it rides an ack that
-  settled one of this node's copies, or from an imported contact file. A
-  refused stranger's card is never stored.
-- **Carriage.** `serve` answers `carrier.carry` on `chat.carrier_socket`:
-  `carried` only once one relay of the peer's chat card accepted the envelope
-  journaled under the daemon's idempotency key (a retry of that key resends
-  the journaled envelope, or answers at once when a relay already took it),
-  `no-peer-card` without a valid chat card of the peer, `peer-cap` when this
-  node already keeps 24 chat envelopes for that peer (copies, every
-  generation not yet withdrawn, evidence frames and its own delivery acks;
-  envelopes the peer's mailbox listing no longer shows are not counted), and
-  `retry` for anything that may pass later. A key whose journaled packet
-  expired before any relay accepted it is signed again under the same key
-  (an expired packet can never be accepted by the recipient), so a retry
-  after a long outage carries rather than fails. An envelope with a deposit
-  still due at one of its relays always counts towards the cap, and so does
-  every envelope at a relay whose listing fails. When generation N+1 is accepted,
-  generation N is withdrawn at every relay that may hold it, journaled and
-  retried like the withdrawal after a card revocation; a withdrawn key is
-  never deposited again. Chat packets may use the full sealed packet bound;
-  rail packets keep 128 KiB.
-- **Receiving.** The one poll loop lists every rail and chat relay and
-  dispatches by key id. A chat frame goes to the daemon's
-  `carrier.deliver` or `carrier.delivery-ack` on
-  `chat.messenger_carrier_socket`; the kind-2 frame the daemon returns for a
-  copy is sent back to the sender. `retry`, an unreachable daemon socket and
-  unavailable finalized state leave the envelope at the relay; every other
-  outcome, refusals included, is relay-acknowledged.
-- **No Messenger packet transport.** A node with a `chat` section refuses to
-  start with `messenger_socket` set: rail packets never travel inside chat.
-- **Timeout.** `chat.timeout_seconds` (`init --chat-timeout-seconds`) bounds
-  one carrier operation in both directions: 0 means 30 s, otherwise 1 to
-  300. Set it to the daemon's `relay_carriage.timeout_seconds`.
-- **Card signer.** The chat card is signed by the packet controller, like
-  the rail and offer cards. This is a deliberate choice. The relay spec
-  recommends a dedicated card-signing controller (a SHOULD), but the
-  off-chain verifiers (`VerifyKeyCard`, `agentpacket.VerifyContact`,
-  `agentpacket.VerifySender`) accept a signature by any controller of the
-  Agent's finalized policy and check no purpose or weight. A second controller
-  could therefore sign any Agent Packet and any card as the Agent, and kept in
-  the same vault it would add an impersonation key while isolating little.
-  A dedicated card controller becomes worthwhile only after a protocol change
-  makes verifiers check a card-signing purpose. Until then, revoking a chat
-  card early means replacing the packet controller, with the procedure and
-  costs under "Revoking a card" above.
-
-Setup, with the Messenger daemon configured to the same paths:
-
-1. `init ... --relay-url <relay> --messenger-carrier-socket <daemon
-   listen_socket_path> [--chat-relay-url <relay>] [--chat-carrier-socket
-   <daemon carry_socket_path>] [--chat-card-path <daemon card_path>]
-   --messenger-evidence-dir <daemon evidence_export_dir>
-   --messenger-contact-dir <daemon contact_dir>`;
-2. `openfox earning chat init --rail-config <file>` issues the chat key and a
-   30-day card signed by the packet controller and writes it to the card
-   path (start the daemon only after this: it refuses a missing card);
-   `serve` republishes it while less than 15 days remain, and `chat
-   republish` does so on demand;
-3. once the daemon has published, `openfox earning chat contact export
-   --rail-config <file> --out <contact>` writes the contact file
-   (`tos.openfox.chat-contact.v1`, the daemon's `relay-contact.json` wrapped,
-   carrying the current card);
-4. the peer runs `openfox earning chat contact import --rail-config <file>
-   --file <contact>`: the card is verified against finalized state and
-   stored, and the relay contact goes to the daemon's contact directory,
-   where the daemon verifies and commits the evidence. Importing is the
-   owner's admission decision;
-5. `openfox earning chat status --rail-config <file>` shows the current chat
-   card, whether the card path holds it, the held chat cards and the chat
-   journal; `preflight` checks the section and the published card;
-6. `openfox earning chat contact remove --rail-config <file> <agent>`
-   deletes that Agent's stored chat cards and the contact file its import
-   wrote (for example after the daemon refused its evidence), so it stops
-   occupying a card slot; a running `serve` stops sealing to it at once. An
-   Agent with neither is refused. This stops only this node from sealing to
-   the peer: no copy is carried to it and no delivery ack goes back to it.
-   It does not remove the peer's committed relay evidence in the Messenger
-   daemon, which still treats the peer as admitted and accepts its copies.
-   To stop receiving from the peer, change the daemon's admission policy.
+Enable the [authenticated channel](tos-messenger.md) with its runtime
+`socket_path` and private `daemon_config_file`. Startup checks that the
+profile binds that socket to the builtin carrier and probes the runtime
+before polling. Start and stop the separately managed daemon through its
+service manager. Never reuse the rail state directory for the daemon.
 
 ## Configuration
 
@@ -1085,9 +681,11 @@ write it; it can also be written by hand:
   "tosctl": {"binary": "/…/tosctl", "sha256": "…", "config_path": "/…/tosctl-config.json", "vault_url_env": "VAULT_URL"},
   "wallet_name": "provider",
   "wallet_address": "0:…",
-  "messenger_socket": "/…/messenger.sock",
   "direct_peers": {"agent_…": "/…/peer/rail-receiver.sock"},
   "relay_urls": ["https://relay-a.example", "https://relay-b.example"],
+  "relay_directories": ["https://directory-a.example", "https://directory-b.example"],
+  "transport_delegation_file": "/…/transport-delegation",
+  "transport_seed_file": "/…/transport-seed",
   "receiver_socket": "/…/rail-receiver.sock",
   "provider": {"capability_id": "cap_…", "version": "1.0.0", "manifest_file": "/…/<digest>.cbor",
                "attestor_controller": "service-attestor", "respond_budget_seconds": 120,
@@ -1102,8 +700,9 @@ write it; it can also be written by hand:
 ```
 
 `chain_global_config_file` is used by `offer` (tosctl derives the registry
-identity domain from it). Any of `messenger_socket`, `direct_peers` and
-`relay_urls` may be omitted as long as one is set. `relay_urls` is in ascending
+identity domain from it). Either `direct_peers` or
+`relay_urls` must be set. Relay deployments also require the transport files
+and at least two directories (defaulting to the relays). `relay_urls` is in ascending
 byte order, as the key card lists it. `provider.offer_file` is the offer file
 `offer` wrote; with relays, `serve` rewrites it with each successor key card.
 `provider.gateway_key_card_file` (optional, needs `relay_urls`, absolute and

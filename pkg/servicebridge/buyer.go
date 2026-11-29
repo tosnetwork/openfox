@@ -21,6 +21,7 @@ import (
 	"github.com/tosnetwork/ai/protocol/pkg/buyersdk"
 	"github.com/tosnetwork/ai/protocol/pkg/nativecore"
 	"github.com/tosnetwork/ai/protocol/pkg/quoteexchange"
+	"github.com/tosnetwork/ai/protocol/pkg/railwork"
 	"github.com/tosnetwork/ai/protocol/pkg/serviceactor"
 	"google.golang.org/protobuf/proto"
 )
@@ -133,7 +134,9 @@ type BuyerConfig struct {
 	Courier  *Courier
 	// RelayKeys, when the node has a relay carrier, supplies the buyer's own
 	// key card for each task.
-	RelayKeys *RelayKeys
+	RelayKeys ownCards
+	Contacts  contactIssuer
+	Report    func(string, error)
 	// Cards, when the node has a relay carrier, takes the provider's key
 	// card from a result of one of this buyer's purchases.
 	Cards     *PeerCards
@@ -389,7 +392,7 @@ func (b *Buyer) Buy(ctx context.Context, capabilityID, version string, archive [
 	}
 	// Nothing is paid for a task that could not be delivered: the call
 	// would only lead to a refund.
-	if route, known := b.config.Courier.Route(provider); known && route == RouteNone {
+	if route, known := b.config.Courier.Route(ctx, provider); known && route == RouteNone {
 		return PurchaseRecord{}, fmt.Errorf("%w (provider %s)", ErrProviderUnreachable, provider)
 	}
 	costs, err := QuoteCosts(
@@ -578,6 +581,17 @@ func (b *Buyer) HandleResult(ctx context.Context, message Message) error {
 	if err := b.learnProviderCard(ctx, &record, result.Header.ProviderKeyCard); err != nil {
 		return err
 	}
+	if b.config.Contacts != nil && result.Header.Contact != "" {
+		if err := b.config.Contacts.AcceptContact(
+			ctx,
+			message,
+			result.Header.Contact,
+			decodedCard(result.Header.ProviderKeyCard),
+		); err != nil &&
+			b.config.Report != nil {
+			b.config.Report("relay.contact", err)
+		}
+	}
 	if record.Phase == PurchaseCompleted {
 		return b.acknowledge(ctx, record)
 	}
@@ -599,7 +613,7 @@ func (b *Buyer) acknowledge(ctx context.Context, record PurchaseRecord) error {
 			return errors.New("servicebridge: encode the buyer key card")
 		}
 	}
-	body, err := EncodeAckWithCard(responseHash, card)
+	body, err := railwork.EncodeAckWithContact(responseHash, card, b.contact(ctx, record.ProviderAgentID))
 	if err != nil {
 		return err
 	}
@@ -800,6 +814,7 @@ func (b *Buyer) sendTask(ctx context.Context, record PurchaseRecord) error {
 		CallLT:            record.CallLT,
 		CallHash:          record.CallHash,
 		BuyerKeyCard:      card,
+		Contact:           b.contact(ctx, record.ProviderAgentID),
 	}, Package: pkg, Archive: archive})
 	if err != nil {
 		return err
@@ -976,4 +991,19 @@ func (b *Buyer) SetDisclosure(disclose func(Costs)) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 	b.config.Disclose = disclose
+}
+
+// contact is called only for the provider bound to this admitted purchase.
+func (b *Buyer) contact(ctx context.Context, peer string) railwork.ContactGrant {
+	if b.config.Contacts == nil {
+		return ""
+	}
+	grant, err := b.config.Contacts.IssueContact(ctx, peer)
+	if err != nil {
+		if b.config.Report != nil {
+			b.config.Report("relay.contact", err)
+		}
+		return ""
+	}
+	return grant
 }

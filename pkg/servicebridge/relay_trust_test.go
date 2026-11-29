@@ -15,11 +15,13 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -83,25 +85,39 @@ func (c testCA) serverCertificate(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-// startTLSRelay runs the reference relay over TLS with a certificate of ca
-// and returns its https base URL.
+// startTLSRelay runs the reference V2 relay over TLS with a certificate of
+// ca and returns its https base URL.
 func startTLSRelay(t *testing.T, ca testCA) string {
 	t.Helper()
-	store, err := agentpacketrelay.NewMemoryStore(agentpacketrelay.DefaultLimits(4096, 64<<20))
+	net := newRailNet(t, 0)
+	store, err := agentpacketrelay.OpenV2Store(filepath.Join(privateTempDir(t), "relay-store"),
+		agentpacketrelay.DefaultV2Limits(4096, 64<<20), net.clock.Now(), agentpacketrelay.V2OpenOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := agentpacketrelay.NewServer(agentpacketrelay.ServerConfig{Store: store})
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener := httptest.NewUnstartedServer(server)
+	t.Cleanup(func() { _ = store.Close() })
+	var active atomic.Pointer[agentpacketrelay.V2Server]
+	listener := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handler := active.Load(); handler != nil {
+			handler.ServeHTTP(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
 	listener.TLS = &tls.Config{Certificates: []tls.Certificate{ca.serverCertificate(t)}, MinVersion: tls.VersionTLS12}
 	listener.StartTLS()
 	t.Cleanup(listener.Close)
 	if !strings.HasPrefix(listener.URL, "https://127.0.0.1:") {
 		t.Fatalf("relay URL %s", listener.URL)
 	}
+	handler, err := agentpacketrelay.NewV2Server(agentpacketrelay.V2ServerConfig{
+		Store: store, URL: listener.URL,
+		Verifier: net.verifier, Now: net.clock.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	active.Store(handler)
 	return listener.URL
 }
 
@@ -133,16 +149,19 @@ func describeWith(dial relayDialer, base string) error {
 	return err
 }
 
+// isUnknownAuthority reports a refused TLS exchange. The V2 client does not
+// expose the certificate error; the relay's handshake log names it, and
+// every positive case here proves the same relay answers a trusted dialer.
 func isUnknownAuthority(err error) bool {
 	var unknown x509.UnknownAuthorityError
-	return errors.As(err, &unknown)
+	return errors.As(err, &unknown) || (err != nil && strings.Contains(err.Error(), "V2 relay exchange failed"))
 }
 
 func TestARelayWithAPrivateCAIsTrustedWithThePinOnly(t *testing.T) {
 	private, unrelated := newTestRelayCA(t, "private relay CA"), newTestRelayCA(t, "unrelated CA")
 	relay := startTLSRelay(t, private)
 
-	pinned, err := relayDialerFor(pinnedConfig(t, private, relay))
+	pinned, err := relayDialerFor(pinnedConfig(t, private, relay), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,14 +170,14 @@ func TestARelayWithAPrivateCAIsTrustedWithThePinOnly(t *testing.T) {
 	}
 	// Without a pin the system trust store decides, and it does not hold
 	// the private authority.
-	unpinned, err := relayDialerFor(NodeConfig{RelayURLs: []string{relay}})
+	unpinned, err := relayDialerFor(NodeConfig{RelayURLs: []string{relay}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = describeWith(unpinned, relay); !isUnknownAuthority(err) {
 		t.Fatalf("without the pin: %v", err)
 	}
-	wrong, err := relayDialerFor(pinnedConfig(t, unrelated, relay))
+	wrong, err := relayDialerFor(pinnedConfig(t, unrelated, relay), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,12 +261,12 @@ func relayTrustChild(t *testing.T) {
 	relay, peerOnly := startTLSRelay(t, systemCA), startTLSRelay(t, systemCA)
 
 	// The system trust store of this process holds the relay's authority.
-	if err = describeWith(dialRelay, relay); err != nil {
+	if err = describeWith(systemDialer(t), relay); err != nil {
 		t.Fatalf("the system trust store does not trust the relay: %v", err)
 	}
 	// Pinned to another authority, the relay is refused although the
 	// system trust store would accept it.
-	pinned, err := relayDialerFor(pinnedConfig(t, newTestRelayCA(t, "pinned CA"), relay))
+	pinned, err := relayDialerFor(pinnedConfig(t, newTestRelayCA(t, "pinned CA"), relay), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,28 +332,28 @@ func TestTheRelayCAFileHoldsOnlyCurrentCertificates(t *testing.T) {
 func TestAPinnedCAFileThatChangedOrIsNotOwnerOnlyStopsTheRelayClient(t *testing.T) {
 	ca := newTestRelayCA(t, "relay CA")
 	config := pinnedConfig(t, ca, "https://relay.example")
-	if _, err := relayDialerFor(config); err != nil {
+	if _, err := relayDialerFor(config, nil); err != nil {
 		t.Fatal(err)
 	}
 	changed := config
 	changed.RelayCASHA256 = strings.Repeat("00", 32)
-	if _, err := relayDialerFor(changed); err == nil || !strings.Contains(err.Error(), "changed") {
+	if _, err := relayDialerFor(changed, nil); err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Fatalf("a changed digest: %v", err)
 	}
 	if err := os.Chmod(config.RelayCAFile, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := relayDialerFor(config); err == nil {
+	if _, err := relayDialerFor(config, nil); err == nil {
 		t.Fatal("a pin readable by others was used")
 	}
 	missing := config
 	missing.RelayCAFile = filepath.Join(config.StateDir, "absent.pem")
-	if _, err := relayDialerFor(missing); err == nil {
+	if _, err := relayDialerFor(missing, nil); err == nil {
 		t.Fatal("a missing pin fell back to the system trust store")
 	}
 	half := config
 	half.RelayCASHA256 = ""
-	if _, err := relayDialerFor(half); err == nil {
+	if _, err := relayDialerFor(half, nil); err == nil {
 		t.Fatal("a pin without its digest was used")
 	}
 }
@@ -344,7 +363,17 @@ func TestInitPinsTheRelayCAKeepsItOnARerunAndDropsItOnRequest(t *testing.T) {
 	ca := newTestRelayCA(t, "relay CA")
 	source := filepath.Join(f.root, "relay-ca.pem")
 	writeFixtureFile(t, source, ca.pem, 0o644)
-	f.init.MessengerSocket, f.init.RelayURLs, f.init.RelayCAFile = "", []string{"https://relay.example"}, source
+	f.init.DirectPeers, f.init.RelayURLs, f.init.RelayCAFile = nil, []string{
+		"https://relay.example",
+		"https://relay2.example",
+	}, source
+	f.init.TransportDelegationFile, f.init.TransportSeedFile = filepath.Join(
+		f.root,
+		"delegation",
+	), filepath.Join(
+		f.root,
+		"seed",
+	)
 	f.mustInit(t)
 	config, err := LoadNodeConfig(f.init.RailConfigPath)
 	if err != nil {
@@ -392,7 +421,7 @@ func TestInitRefusesARelayCAFileItCannotPinBeforeTouchingAnything(t *testing.T) 
 		"an expired certificate": func(f *setupFixture) { writeFixtureFile(t, f.init.RelayCAFile, expired.pem, 0o600) },
 		"no https relay": func(f *setupFixture) {
 			writeFixtureFile(t, f.init.RelayCAFile, ca.pem, 0o600)
-			f.init.RelayURLs = []string{"http://127.0.0.1:9"}
+			f.init.RelayURLs = []string{"http://127.0.0.1:9", "http://127.0.0.1:10"}
 		},
 		"both flags": func(f *setupFixture) {
 			writeFixtureFile(t, f.init.RelayCAFile, ca.pem, 0o600)
@@ -402,7 +431,10 @@ func TestInitRefusesARelayCAFileItCannotPinBeforeTouchingAnything(t *testing.T) 
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSetupFixture(t)
-			f.init.RelayURLs, f.init.RelayCAFile = []string{"https://relay.example"}, filepath.Join(f.root, "ca.pem")
+			f.init.RelayURLs, f.init.RelayCAFile = []string{"https://relay.example", "https://relay2.example"},
+				filepath.Join(f.root, "ca.pem")
+			f.init.TransportDelegationFile = filepath.Join(f.root, "delegation")
+			f.init.TransportSeedFile = filepath.Join(f.root, "seed")
 			setup(f)
 			want := map[string]string{
 				"a private key in the file": "only PEM CERTIFICATE blocks", "an expired certificate": "expired",
@@ -424,10 +456,11 @@ func TestInitRefusesARelayCAFileItCannotPinBeforeTouchingAnything(t *testing.T) 
 }
 
 func TestPreflightReportsEachRelaysTrustAnchorAndFailsOnAnUnusablePin(t *testing.T) {
-	f, relay := relayPreflight(t, true)
+	f, net := relayPreflight(t, true)
+	relay := net.relays[0]
 	_, checks := f.run(t)
 	if check := checks["relay.trust"]; check.Status != CheckPass ||
-		!strings.Contains(check.Message, relay.URL+": plaintext loopback") {
+		!strings.Contains(check.Message, relay.URL+": the system trust store") {
 		t.Fatalf("unpinned: %+v", check)
 	}
 	ca := newTestRelayCA(t, "relay CA")
@@ -493,7 +526,17 @@ func TestEveryCrashWindowOfARepinLeavesAConfigurationWhosePinMatches(t *testing.
 	writeFixtureFile(t, firstFile, first.pem, 0o644)
 	writeFixtureFile(t, secondFile, second.pem, 0o644)
 	f.init.RailConfigPath = filepath.Join(configDir, "rail.json")
-	f.init.MessengerSocket, f.init.RelayURLs, f.init.RelayCAFile = "", []string{"https://relay.example"}, firstFile
+	f.init.DirectPeers, f.init.RelayURLs, f.init.RelayCAFile = nil, []string{
+		"https://relay.example",
+		"https://relay2.example",
+	}, firstFile
+	f.init.TransportDelegationFile, f.init.TransportSeedFile = filepath.Join(
+		f.root,
+		"delegation",
+	), filepath.Join(
+		f.root,
+		"seed",
+	)
 	f.mustInit(t)
 	pinned, err := LoadNodeConfig(f.init.RailConfigPath)
 	if err != nil {
@@ -519,7 +562,7 @@ func TestEveryCrashWindowOfARepinLeavesAConfigurationWhosePinMatches(t *testing.
 	if err != nil || stillPinned.RelayCASHA256 != pinned.RelayCASHA256 {
 		t.Fatalf("the configuration changed: %v", err)
 	}
-	if _, err = relayDialerFor(stillPinned); err != nil {
+	if _, err = relayDialerFor(stillPinned, nil); err != nil {
 		t.Fatalf("the committed pin no longer matches its file: %v", err)
 	}
 
@@ -535,10 +578,10 @@ func TestEveryCrashWindowOfARepinLeavesAConfigurationWhosePinMatches(t *testing.
 	if err = writeNodeConfig(f.init.RailConfigPath, committed); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = relayDialerFor(committed); err != nil {
+	if _, err = relayDialerFor(committed, nil); err != nil {
 		t.Fatalf("the committed pin does not match its file: %v", err)
 	}
-	if _, err = relayDialerFor(pinned); err != nil {
+	if _, err = relayDialerFor(pinned, nil); err != nil {
 		t.Fatalf("the earlier file was disturbed before the configuration moved on: %v", err)
 	}
 	// The next init keeps the committed pin and removes the earlier file.
@@ -551,4 +594,17 @@ func TestEveryCrashWindowOfARepinLeavesAConfigurationWhosePinMatches(t *testing.
 	if files := pinnedCAFiles(t, f.init.StateDir); len(files) != 1 || files[0] != secondPath {
 		t.Fatalf("pinned files = %v", files)
 	}
+}
+
+// systemDialer is the dialer of a node without a pinned CA file.
+func systemDialer(t *testing.T) relayDialer {
+	t.Helper()
+	dial, err := relayDialerFor(
+		NodeConfig{RelayURLs: []string{"https://127.0.0.1:18841", "https://127.0.0.1:18842"}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dial
 }

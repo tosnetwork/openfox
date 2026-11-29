@@ -15,6 +15,7 @@ import (
 	"connectrpc.com/connect"
 	nativev1 "github.com/tosnetwork/ai/protocol/gen/tos/service/v1"
 	"github.com/tosnetwork/ai/protocol/gen/tos/service/v1/tosservicev1connect"
+	"github.com/tosnetwork/ai/protocol/pkg/agentcarrier"
 	"github.com/tosnetwork/ai/protocol/pkg/buyersdk"
 	"github.com/tosnetwork/ai/protocol/pkg/nativeclient"
 )
@@ -72,13 +73,11 @@ func relayQuoteRequest() *nativev1.RequestQuoteProposalRequest {
 // through a relay: the card served next to the Quote is verified, learned,
 // and the task is sealed to it.
 func TestAVerifiedQuoteCarriedCardIsLearnedAndUsedForSealing(t *testing.T) {
-	clock := newRelayClock()
-	agents := relayAgents()
-	relay := startFakeRelay(t, clock)
-	buyer := newRelayTestNode(t, clock, testBuyer, agents, relay)
-	seller := newRelayTestNode(t, clock, testSeller, agents, relay)
-	routes := RoutedTransport{Relay: buyer.carrier.Transport}
-	if routes.Route(testSeller) != RouteNone {
+	net := newRailNet(t, 2)
+	buyer := newRelayTestNode(t, net, testBuyer)
+	seller := newRelayTestNode(t, net, testSeller)
+	routes := RoutedTransport{Relay: buyer.carrier}
+	if buyer.cards.Has(testSeller) {
 		t.Fatal("the buyer could already reach the provider; the test exercises nothing")
 	}
 	var reports []string
@@ -93,13 +92,13 @@ func TestAVerifiedQuoteCarriedCardIsLearnedAndUsedForSealing(t *testing.T) {
 	if len(reports) != 0 {
 		t.Fatalf("the verified card was reported as discarded: %v", reports)
 	}
-	if routes.Route(testSeller) != RouteRelay {
+	if routes.Route(context.Background(), testSeller) != RouteRelay {
 		t.Fatal("the verified Quote-carried card was not learned")
 	}
 	if _, err = buyer.courier.Deliver(context.Background(), relayEnvelopeTo(testSeller), markedBody(10)); err != nil {
 		t.Fatalf("the task could not be sealed to the learned card: %v", err)
 	}
-	seller.pollAll()
+	seller.poll()
 	if len(seller.pending()) != 1 {
 		t.Fatal("the provider did not receive the task sealed to its Quote-carried card")
 	}
@@ -110,42 +109,45 @@ func TestAVerifiedQuoteCarriedCardIsLearnedAndUsedForSealing(t *testing.T) {
 // controller, the validity window, the Capability's finalized owner) keeps
 // it out. Learning a card without that verification fails this test.
 func TestAQuoteCarriedCardThatDoesNotVerifyIsIgnored(t *testing.T) {
-	cases := map[string]func(t *testing.T, clock *relayClock, agents *switchableAgents, relay *fakeRelay) (string, []byte){
+	cases := map[string]func(t *testing.T, clock *relayClock, agents *switchableAgents, net *railNet) (string, []byte){
 		"a card of another Agent than the proposal's provider": func(t *testing.T, clock *relayClock,
-			agents *switchableAgents, relay *fakeRelay) (string, []byte) {
-			return testSeller, newRelayTestNode(t, clock, relayThird, agents, relay).card()
+			agents *switchableAgents, net *railNet,
+		) (string, []byte) {
+			return testSeller, newRelayTestNode(t, net, relayThird).card()
 		},
 		"a card of an Agent that is not the Capability's finalized owner": func(t *testing.T, clock *relayClock,
-			agents *switchableAgents, relay *fakeRelay) (string, []byte) {
+			agents *switchableAgents, net *railNet,
+		) (string, []byte) {
 			// The proposal and the card agree; finalized state names
 			// another owner.
-			return relayThird, newRelayTestNode(t, clock, relayThird, agents, relay).card()
+			return relayThird, newRelayTestNode(t, net, relayThird).card()
 		},
-		"a stale card": func(t *testing.T, clock *relayClock, agents *switchableAgents, relay *fakeRelay) (string, []byte) {
-			card := newRelayTestNode(t, clock, testSeller, agents, relay).card()
-			clock.Advance(RelayKeyLifetime + time.Hour)
+		"a stale card": func(t *testing.T, clock *relayClock, agents *switchableAgents, net *railNet) (string, []byte) {
+			card := newRelayTestNode(t, net, testSeller).card()
+			clock.Advance(agentcarrier.KeyLifetime + time.Hour)
 			return testSeller, card
 		},
 		"a card whose signing controller left the Agent's finalized policy": func(t *testing.T, clock *relayClock,
-			agents *switchableAgents, relay *fakeRelay) (string, []byte) {
-			card := newRelayTestNode(t, clock, testSeller, agents, relay).card()
+			agents *switchableAgents, net *railNet,
+		) (string, []byte) {
+			card := newRelayTestNode(t, net, testSeller).card()
 			agents.revoke(testSeller)
 			return testSeller, card
 		},
-		"a malformed card": func(*testing.T, *relayClock, *switchableAgents, *fakeRelay) (string, []byte) {
+		"a malformed card": func(*testing.T, *relayClock, *switchableAgents, *railNet) (string, []byte) {
 			return testSeller, []byte(`{"not":"a packet"}`)
 		},
-		"an oversized card": func(*testing.T, *relayClock, *switchableAgents, *fakeRelay) (string, []byte) {
+		"an oversized card": func(*testing.T, *relayClock, *switchableAgents, *railNet) (string, []byte) {
 			return testSeller, []byte(strings.Repeat(" ", maxCardJSON+1))
 		},
 	}
 	for name, build := range cases {
 		t.Run(name, func(t *testing.T) {
-			clock := newRelayClock()
-			agents := relayAgents()
-			relay := startFakeRelay(t, clock)
-			buyer := newRelayTestNode(t, clock, testBuyer, agents, relay)
-			provider, card := build(t, clock, agents, relay)
+			net := newRailNet(t, 2)
+			clock := net.clock
+			agents := net.agents
+			buyer := newRelayTestNode(t, net, testBuyer)
+			provider, card := build(t, clock, agents, net)
 			var reports []string
 			source := GatewayQuotes{
 				Client: newCardGateway(t, relayQuotePackage(provider), card), CallerID: "buyer-test",
@@ -181,8 +183,7 @@ func TestABuyerWithoutARouteToTheProviderRefusesToPay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clock := newRelayClock()
-	relayNode := newRelayTestNode(t, clock, testBuyer, relayAgents(), startFakeRelay(t, clock))
+	relayNode := newRelayTestNode(t, newRailNet(t, 2), testBuyer)
 	var reports []string
 	manifests := &MemoryManifests{}
 	quotes := &PackageQuotes{manifests: manifests, next: GatewayQuotes{
@@ -211,7 +212,7 @@ func TestABuyerWithoutARouteToTheProviderRefusesToPay(t *testing.T) {
 	}
 	// The relays are the only route: no direct peer, no Messenger.
 	courier, err := OpenCourier(filepath.Join(f.root, "outbox"), testSigner(t, testBuyer),
-		RoutedTransport{Relay: relayNode.carrier.Transport})
+		RoutedTransport{Relay: relayNode.carrier})
 	if err != nil {
 		t.Fatal(err)
 	}

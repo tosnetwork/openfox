@@ -59,7 +59,6 @@ func serviceInitCommand() *cobra.Command {
 	var windowSeconds int64
 	var maxOpen int
 	var gatewayURL, gatewayToken, gatewayCA, callerID string
-	var chat servicebridge.ChatConfig
 	command := &cobra.Command{
 		Use:   "init",
 		Short: "Establish this node's Agent identity and write its rail configuration",
@@ -112,12 +111,6 @@ func serviceInitCommand() *cobra.Command {
 				return errors.New("a buyer section needs at least one --allow-provider: the spending policy is an " +
 					"allow-list")
 			}
-			if chat.MessengerCarrierSocket != "" {
-				in.Chat = servicebridge.NewChatSection(&chat)
-			} else if len(chat.RelayURLs) > 0 || chat.CarrierSocket != "" || chat.CardPath != "" ||
-				chat.EvidenceExportDir != "" || chat.ContactDir != "" || chat.TimeoutSeconds != 0 {
-				return errors.New("the chat section needs --messenger-carrier-socket")
-			}
 			result, err := servicebridge.RunInit(command.Context(), in, setupEnv(command))
 			if result == nil {
 				return err
@@ -144,14 +137,26 @@ func serviceInitCommand() *cobra.Command {
 	flags.StringVar(&in.RegistryCodeBOC, "registry-code-boc", "", "Native Registry code BOC file (base64)")
 	flags.StringVar(&in.ActorCodeHash, "actor-code-hash", "", "pinned Service Actor release code hash "+
 		"(tvm-cell-sha256:<hex>)")
-	flags.StringVar(&in.MessengerSocket, "messenger-socket", "", "local Messenger daemon socket")
 	flags.StringVar(&in.ReceiverSocket, "receiver-socket", "", "this node's Agent Packet receiver socket (default: "+
 		"<state-dir>/rail-receiver.sock)")
 	flags.StringArrayVar(&directPeers, "direct-peer", nil, "agent_<hex>=<socket>: deliver that Agent's packets to "+
-		"its receiver socket on this host instead of the Messenger (repeatable; same host and user only)")
+		"its receiver socket on this host over the direct route (repeatable; same host and user only)")
 	flags.StringArrayVar(&in.RelayURLs, "relay-url", nil, "Agent Packet Relay base URL this node publishes in its "+
-		"encryption key card and polls (repeatable, at most 4; https, or http only to a loopback host): packets "+
-		"to peers whose verified card is known are sealed end to end and deposited at the peer's relays")
+		"encryption key card and polls (repeatable, 2 to 4; https, or http only to a loopback host): packets "+
+		"resolve verified V2 hints and are sealed end to end to the peer's relays")
+	flags.StringArrayVar(
+		&in.RelayDirectories,
+		"relay-directory",
+		nil,
+		"V2 hint directory (repeat; at least two; default: relay URLs)",
+	)
+	flags.StringVar(
+		&in.TransportDelegationFile,
+		"transport-delegation-file",
+		"",
+		"owner-private finalized relay and hint delegation",
+	)
+	flags.StringVar(&in.TransportSeedFile, "transport-seed-file", "", "owner-private transport signing seed file")
 	flags.StringVar(&in.RelayCAFile, "relay-ca-file", "", "PEM file of one or more certificate authorities this "+
 		"node's own https relays are verified against instead of the system trust store (copied into the "+
 		"owner-only state; kept by a re-run that names neither this nor --relay-system-roots)")
@@ -169,20 +174,6 @@ func serviceInitCommand() *cobra.Command {
 	flags.StringVar(&gatewayToken, "gateway-token-file", "", "buyer: gateway bearer token file")
 	flags.StringVar(&gatewayCA, "gateway-ca-file", "", "buyer: gateway CA file")
 	flags.StringVar(&callerID, "caller-id", "", "buyer: caller id sent to the gateway")
-	flags.StringVar(&chat.MessengerCarrierSocket, "messenger-carrier-socket", "", "chat: the Messenger daemon's "+
-		"carrier socket (its relay_carriage.listen_socket_path); adds the chat carriage section")
-	flags.StringArrayVar(&chat.RelayURLs, "chat-relay-url", nil, "chat: relay base URL the chat card names and "+
-		"the node polls for chat (repeatable, at most 4; default: the --relay-url list)")
-	flags.StringVar(&chat.CarrierSocket, "chat-carrier-socket", "", "chat: socket this node serves carrier.carry "+
-		"on, the daemon's relay_carriage.carry_socket_path (default: <state-dir>/chat-carrier.sock)")
-	flags.StringVar(&chat.CardPath, "chat-card-path", "", "chat: where the current chat card is republished, "+
-		"the daemon's relay_carriage.card_path (default: <state-dir>/relay/chat-card.json)")
-	flags.StringVar(&chat.EvidenceExportDir, "messenger-evidence-dir", "", "chat: the daemon's "+
-		"relay_carriage.evidence_export_dir, read by chat contact export")
-	flags.StringVar(&chat.ContactDir, "messenger-contact-dir", "", "chat: the daemon's discovery.contact_dir, "+
-		"written by chat contact import")
-	flags.Uint64Var(&chat.TimeoutSeconds, "chat-timeout-seconds", 0, "chat: bound of one carrier operation, "+
-		"1 to 300; set it to the daemon's relay_carriage.timeout_seconds (default 30)")
 	flags.BoolVar(&in.Yes, "yes", false, "create the controller, sign and send as previewed")
 	for _, name := range []string{
 		"rail-config", "state-dir", "rpc", "global-config", "network-label", "tosctl", "tosctl-config", "wallet",
@@ -238,8 +229,13 @@ func serviceOfferCommand() *cobra.Command {
 	flags.StringVar(&cleanupBounty, "cleanup-bounty", "", "bounty for sweeping an expired request, in TOS (0.1 to 1)")
 	flags.Uint32Var(&responseSLA, "response-sla", 0, "seconds a call has to be responded to (3600 to 2592000; "+
 		"600 to 2592000 with --test-profile-actor)")
-	flags.Uint32Var(&refundWindow, "refund-claim-window", 0, "seconds a refund stays claimable (3600 to 2592000; 600 to "+
-		"2592000 with --test-profile-actor)")
+	flags.Uint32Var(
+		&refundWindow,
+		"refund-claim-window",
+		0,
+		"seconds a refund stays claimable (3600 to 2592000; 600 to "+
+			"2592000 with --test-profile-actor)",
+	)
 	flags.StringVar(&in.Version, "version", servicebridge.DefaultOfferVersion, "Capability version")
 	flags.StringVar(&in.AttestorController, "attestor-controller", servicebridge.DefaultAttestorController,
 		"vault controller that attests responses (created if absent)")

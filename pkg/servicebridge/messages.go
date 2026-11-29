@@ -79,7 +79,9 @@ func EncodeTask(task Task) ([]byte, error) {
 		card = decoded
 	}
 	header.Schema, header.BuyerKeyCard, header.PackageBase64, header.SourceDigest = "", "", "", ""
-	return railwork.EncodeTask(railwork.Task{Header: header, Package: task.Package, Archive: task.Archive, BuyerKeyCard: card})
+	return railwork.EncodeTask(
+		railwork.Task{Header: header, Package: task.Package, Archive: task.Archive, BuyerKeyCard: card},
+	)
 }
 
 // DecodeTask parses a task message and checks the archive against its
@@ -110,6 +112,15 @@ func EncodeResult(responseHash [32]byte, receiptBOC, artifact []byte) ([]byte, e
 // card packet JSON, or none when card is empty.
 func EncodeResultWithCard(responseHash [32]byte, receiptBOC, artifact, card []byte) ([]byte, error) {
 	return railwork.EncodeResult(responseHash, receiptBOC, artifact, card)
+}
+
+// EncodeResultWithContact carries the provider's reply credential with its result.
+func EncodeResultWithContact(
+	hash [32]byte,
+	receipt, artifact, card []byte,
+	grant railwork.ContactGrant,
+) ([]byte, error) {
+	return railwork.EncodeResultWithContact(hash, receipt, artifact, card, grant)
 }
 
 // DecodeResult parses a result message.

@@ -14,12 +14,14 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/tosnetwork/ai/messenger/pkg/localapi"
 )
 
 const (
-	requestSchema  = "tos.messaging.local-request.v10"
-	responseSchema = "tos.messaging.local-response.v5"
-	maxFrameBytes  = 2 << 20
+	requestSchema  = localapi.RequestSchema
+	responseSchema = localapi.ResponseSchema
+	maxFrameBytes  = localapi.MaxFrameBytes
 )
 
 type localRequest struct {

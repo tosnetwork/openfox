@@ -24,7 +24,7 @@ const maxDirectResponse = 4 << 10
 // logged, and nothing a peer's socket answers is repeated.
 var (
 	ErrNoPacketRoute = errors.New(
-		"servicebridge: no route to the recipient Agent: it is not a direct peer and no Messenger is configured",
+		"servicebridge: no direct peer or usable V2 relay route to the recipient Agent",
 	)
 	ErrDirectSocketInvalid = errors.New(
 		"servicebridge: the direct peer socket is missing, a symbolic link, not a socket, owned by another user " +
@@ -179,46 +179,50 @@ func (t DirectTransport) Send(ctx context.Context, packet OutboundPacket) error 
 }
 
 // RoutedTransport sends a packet directly when its recipient is a direct
-// peer, through the relay carrier when a key card of the recipient is held,
-// and through Fallback otherwise. Without a route the send fails rather than
-// being dropped.
+// peer and through the V2 rail lane when a verified key card of the
+// recipient is held. Without a route the send fails rather than being
+// dropped, so a buyer refuses to pay a provider it cannot reach.
 type RoutedTransport struct {
-	Direct   DirectTransport
-	Relay    *RelayTransport
-	Fallback PacketTransport
+	Direct DirectTransport
+	Relay  *RailCarrier
 }
 
-// Route names the transport a recipient's packets take.
-func (t RoutedTransport) Route(recipient string) string {
+// Route chooses a transport for sending. The purchase gate separately
+// requires a successful relay description before the buyer commits funds.
+func (t RoutedTransport) Route(ctx context.Context, recipient string) string {
 	if _, ok := t.Direct.Peers[recipient]; ok {
 		return RouteDirect
 	}
-	if t.Relay.Reaches(recipient) {
+	if t.Relay != nil && t.Relay.Reaches(ctx, recipient) {
 		return RouteRelay
-	}
-	if t.Fallback != nil {
-		return RouteMessenger
 	}
 	return RouteNone
 }
 
+func (t RoutedTransport) checkPaidRoute(ctx context.Context, recipient string) error {
+	if _, ok := t.Direct.Peers[recipient]; ok {
+		return nil
+	}
+	if t.Relay == nil {
+		return ErrNoPacketRoute
+	}
+	return t.Relay.checkPaidRoute(ctx, recipient)
+}
+
 // Packet routes.
 const (
-	RouteDirect    = "direct"
-	RouteRelay     = "relay"
-	RouteMessenger = "messenger"
-	RouteNone      = "none"
+	RouteDirect = "direct"
+	RouteRelay  = "relay"
+	RouteNone   = "none"
 )
 
 // Send implements PacketTransport.
 func (t RoutedTransport) Send(ctx context.Context, packet OutboundPacket) error {
-	switch t.Route(packet.RecipientAgentID) {
+	switch t.Route(ctx, packet.RecipientAgentID) {
 	case RouteDirect:
 		return t.Direct.Send(ctx, packet)
 	case RouteRelay:
 		return t.Relay.Send(ctx, packet)
-	case RouteMessenger:
-		return t.Fallback.Send(ctx, packet)
 	default:
 		return ErrNoPacketRoute
 	}
@@ -226,31 +230,17 @@ func (t RoutedTransport) Send(ctx context.Context, packet OutboundPacket) error 
 
 // openPacketTransport builds the node's transport from its configuration
 // and fails closed when no recipient could ever be reached.
-func openPacketTransport(config NodeConfig, relay *RelayTransport) (PacketTransport, error) {
+func openPacketTransport(config NodeConfig, relay *RailCarrier) (PacketTransport, error) {
 	if err := validateDirectPeers(config.DirectPeers); err != nil {
 		return nil, err
 	}
 	if _, self := config.DirectPeers[config.AgentID]; self {
 		return nil, errors.New("servicebridge: direct_peers names this node's own Agent")
 	}
-	routed := RoutedTransport{Direct: DirectTransport{Peers: config.DirectPeers}, Relay: relay}
-	if config.MessengerSocket != "" {
-		open := registeredFallbackTransport()
-		if open == nil {
-			return nil, ErrNoFallbackTransport
-		}
-		fallback, err := open(config.MessengerSocket)
-		if err != nil {
-			return nil, err
-		}
-		if fallback == nil {
-			return nil, errors.New("servicebridge: the fallback packet transport did not open")
-		}
-		routed.Fallback = fallback
+	if len(config.DirectPeers) == 0 && relay == nil {
+		return nil, errors.New(
+			"servicebridge: the rail node has no packet transport: configure direct_peers or relay_urls",
+		)
 	}
-	if routed.Fallback == nil && len(config.DirectPeers) == 0 && relay == nil {
-		return nil, errors.New("servicebridge: the rail node has no packet transport: configure messenger_socket, " +
-			"direct_peers or relay_urls")
-	}
-	return routed, nil
+	return RoutedTransport{Direct: DirectTransport{Peers: config.DirectPeers}, Relay: relay}, nil
 }

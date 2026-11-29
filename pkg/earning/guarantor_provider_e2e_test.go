@@ -331,24 +331,20 @@ const (
 	// and lets its successor deadline pass; the terminal fallback at that
 	// deadline replaces it.
 	guarantorLateCandidateTimesOut
-	// guarantorLateBeforeOrdinaryDeadline admits a disputed decision shortly
-	// before the terminal resolution deadline, so its resolution window is
-	// still open when claim filing closes late; the late-recovery fallback is
-	// admitted at the filing close, before that window ends.
-	guarantorLateBeforeOrdinaryDeadline
+	// guarantorTooLateForOrdinaryDecision tries a disputed decision too near
+	// the terminal deadline; the continuation budget must refuse it.
+	guarantorTooLateForOrdinaryDecision
 	// guarantorCollateralAttested runs a collateral-attested coverage whose
 	// activation carries a signed collateral lock and signed control evidence,
 	// cancels it, and closes it through the initial fallback.
 	guarantorCollateralAttested
 )
 
-// TestGuarantorLateRecoveryIsTriggeredByTheFilingCloseAlone: the late-recovery
-// fallback is refused one second before the late filing close and admitted at
-// it, although the disputed head's own resolution deadline has not passed;
-// the ordinary fallback from the same head is still refused before that
-// deadline.
-func TestGuarantorLateRecoveryIsTriggeredByTheFilingCloseAlone(t *testing.T) {
-	runGuarantorProviderLifecycle(t, guarantorLateBeforeOrdinaryDeadline)
+// TestGuarantorRefusesOrdinaryDecisionThatCannotCloseBeforeTerminalDeadline
+// pins the continuation budget: the old late ordinary-admission scenario is
+// outside the released protocol and must not produce a committed decision.
+func TestGuarantorRefusesOrdinaryDecisionThatCannotCloseBeforeTerminalDeadline(t *testing.T) {
+	runGuarantorProviderLifecycle(t, guarantorTooLateForOrdinaryDecision)
 }
 
 // TestGuarantorLateRecoveryFromAReviewingHeadAfterAnOrdinaryChallenge: an
@@ -621,7 +617,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	agreementExpiresAt := uint64(now.Add(time.Hour).Unix())
 	lateScenario := scenario == guarantorLateRecoveryFallback || scenario == guarantorLateFromDisputedFallback ||
 		scenario == guarantorLateFromReviewingFallback || scenario == guarantorLateCandidateTimesOut ||
-		scenario == guarantorLateBeforeOrdinaryDeadline
+		scenario == guarantorTooLateForOrdinaryDecision
 	// Collateral is locked until the Agreement expires, so the hard-effect
 	// deadline of a collateralized coverage is one reorg window before that.
 	hardEffectDeadline := agreementExpiresAt
@@ -631,26 +627,42 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	deadlines := deriveGuarantorTestDeadlines(t, capacity, hardEffectDeadline, lateScenario,
 		claimProfile.MaximumLateIngressRecoveryWindowSeconds)
 	requested := guarantor.RequestedCoverageTermsV1{SchemaVersion: 1, CoverageCategory: "service-default",
-		MaximumLateIngressRecoveryWindowSeconds: deadlines.lateIngressWindowSeconds,
-		MaximumTerminalResolutionDeadlineUnix:   deadlines.terminalResolution,
-		MaximumLateRecoveryTerminalDeadlineUnix: deadlines.lateRecoveryTerminal,
-		BenefitKind:                             guarantor.BenefitFixed, CoverageAsset: asset,
-		RequestedAggregatePayout: commerce.AtomicAmountV1{Asset: asset, AmountAtomic: "1000"},
-		RequestedPerClaim:        commerce.AtomicAmountV1{Asset: asset, AmountAtomic: "500"}, MaximumClaims: 2,
-		RequestedClosureCapacity: capacity, RequestedCoverageStartsAtUnix: uint64(now.Add(2 * time.Minute).Unix()),
-		RequestedCoverageEndsAtUnix:    uint64(now.Add(30 * time.Minute).Unix()),
-		RequestedClaimFilingEndsAtUnix: uint64(now.Add(40 * time.Minute).Unix()), MaximumReviewDeadlineSeconds: 60,
-		MaximumChallengeWindowSeconds: 60, MaximumNonterminalResolutionWindowSeconds: 60,
-		MaximumSuccessorDecisionWindowSeconds: 60, MaximumPayoutDeadlineSeconds: 60, MaximumAdapterRecoveryWindowSeconds: 60,
-		ClaimTriggerProfile: trigger, ClaimEvidenceProfile: evidence, SelectedAssuranceLevel: assurance,
-		SelectedCollateralProfileDigest: collateralProfileDigest,
-		SelectedClaimProfileDigest:      claimProfileDigest, SelectedPayoutAdapterProfile: payoutAdapter}
+		MaximumClaimIngressResolutionGraceSeconds: claimProfile.MaximumClaimIngressResolutionGraceSeconds,
+		MaximumLateIngressRecoveryWindowSeconds:   deadlines.lateIngressWindowSeconds,
+		MaximumTerminalResolutionDeadlineUnix:     deadlines.terminalResolution,
+		MaximumLateRecoveryTerminalDeadlineUnix:   deadlines.lateRecoveryTerminal,
+		BenefitKind:                               guarantor.BenefitFixed,
+		CoverageAsset:                             asset,
+		RequestedAggregatePayout:                  commerce.AtomicAmountV1{Asset: asset, AmountAtomic: "1000"},
+		RequestedPerClaim: commerce.AtomicAmountV1{
+			Asset:        asset,
+			AmountAtomic: "500",
+		},
+		MaximumClaims:                             2,
+		RequestedClosureCapacity:                  capacity,
+		RequestedCoverageStartsAtUnix:             uint64(now.Add(2 * time.Minute).Unix()),
+		RequestedCoverageEndsAtUnix:               uint64(now.Add(30 * time.Minute).Unix()),
+		RequestedClaimFilingEndsAtUnix:            uint64(now.Add(40 * time.Minute).Unix()),
+		MaximumReviewDeadlineSeconds:              60,
+		MaximumChallengeWindowSeconds:             60,
+		MaximumNonterminalResolutionWindowSeconds: 60,
+		MaximumSuccessorDecisionWindowSeconds:     60,
+		MaximumPayoutDeadlineSeconds:              60,
+		MaximumAdapterRecoveryWindowSeconds:       60,
+		ClaimTriggerProfile:                       trigger,
+		ClaimEvidenceProfile:                      evidence,
+		SelectedAssuranceLevel:                    assurance,
+		SelectedCollateralProfileDigest:           collateralProfileDigest,
+		SelectedClaimProfileDigest:                claimProfileDigest,
+		SelectedPayoutAdapterProfile:              payoutAdapter,
+	}
 	requestedDigest, err := guarantor.RequestedCoverageTermsDigest(requested)
 	if err != nil {
 		t.Fatal(err)
 	}
-	requestBody := guarantor.CoverageQuoteRequestBodyV1{SchemaVersion: 1, RequestID: "request:coverage",
-		ServiceIntentDigest: digest("d"), ServiceProfileDigest: profileDigest, RequesterAgentID: "agent:covered",
+	requestBody := guarantor.CoverageQuoteRequestBodyV1{
+		SchemaVersion: 1, RequestID: "request:coverage",
+		ServiceIntentDigest: operationDigest, ServiceProfileDigest: profileDigest, RequesterAgentID: "agent:covered",
 		GuarantorAgentID: "agent:guarantor", CoveredPartyAgentID: "agent:covered", BeneficiaryAgentID: "agent:covered",
 		ClaimantSubjects: []string{"agent:covered"}, UnderlyingAgreementBodyDigest: underlyingDigest,
 		CoveredObligationIDs: []string{"obligation:work"}, RequestedTermsDigest: requestedDigest,
@@ -658,14 +670,16 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		SelectedAssuranceLevel: assurance, SelectedClaimProfileDigest: claimProfileDigest,
 		SelectedCollateralProfileDigest: collateralProfileDigest,
 		SelectedDecisionProfile:         decisionProfile, SelectedPayoutAdapterProfile: payoutAdapter,
-		CreatedAtUnix: uint64(now.Unix()), ExpiresAtUnix: uint64(now.Add(10 * time.Minute).Unix())}
+		CreatedAtUnix: uint64(now.Unix()), ExpiresAtUnix: requested.RequestedCoverageStartsAtUnix,
+	}
 	requestBodyDigest, _ := codec.Digest("tos.service.agent-guarantor-quote-request-body.v1", requestBody)
+	requestProfile := guarantor.NativeAgentAuthorizationProfileV1()
 	coveredAuthorization, err := guarantor.SignObjectAuthorization(
 		context.Background(),
 		guarantor.AuthorizationStatementV1{
 			SchemaVersion:    1,
-			AuthoritySubject: "agent:covered", ProfileURI: ref("d", "request-authority").ProfileURI, ProfileVersion: 1,
-			ProfileDigest: ref("d", "request-authority").ProfileDigest, AuthorizedObjectKind: "coverage-quote-request",
+			AuthoritySubject: "agent:covered", ProfileURI: requestProfile.ProfileURI, ProfileVersion: 1,
+			ProfileDigest: requestProfile.ProfileDigest, AuthorizedObjectKind: "coverage-quote-request",
 			AuthorizedBodyDigest: requestBodyDigest, ValidationTimeUnix: uint64(now.Unix()),
 		},
 		"tos.service.agent-guarantor-quote-request-signature.v1",
@@ -682,34 +696,102 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	}
 	agreementProfile := commerce.AgentSignatureProfileDigest()
 	firmOfferEvidenceProfile := guarantor.FirmOfferAgreementEvidenceProfileV1()
-	agreement := commerce.AgentAgreementBody{SchemaVersion: 1, AgreementID: "agreement:coverage", Version: 1,
-		NetworkContext: "tos:test", Participants: []commerce.AgreementParticipant{{AgentID: "agent:covered", Roles: []string{"covered"}},
-			{AgentID: "agent:guarantor", Roles: []string{"guarantor"}}}, TermsContentType: "text/plain", Terms: []byte("fixed benefit coverage"),
-		Obligations: []commerce.AgreementObligation{{ObligationID: "obligation:coverage", Kind: "coverage",
-			ObligorAgentID: "agent:guarantor", BeneficiaryAgentID: "agent:covered", SubjectContentType: "text/plain",
-			Subject: []byte("guarantee covered work"), ConfidentialityPolicy: "participants", CancellationPolicy: "mutual",
-			DisputePolicy: "evidence", AuthorizationPredicateIDs: []string{"predicate:guarantor"}},
-			{ObligationID: "obligation:payout", Kind: "guarantor.payout.template", ObligorAgentID: "agent:guarantor",
-				BeneficiaryAgentID: "agent:covered", SubjectContentType: "text/plain", Subject: []byte("conditional coverage payout"),
-				Amount: &commerce.AgreementAmount{AssetNamespace: asset.AssetNamespace, AssetIdentifier: asset.AssetIdentifier,
-					AmountAtomic: "1000", Unit: asset.Unit}, ConfidentialityPolicy: "participants",
-				CancellationPolicy: "coverage-terms", DisputePolicy: "evidence", SettlementAdapterURI: payoutAdapter.ProfileURI,
-				SettlementParameters: []byte("covered-wallet"), AuthorizationPredicateIDs: []string{"predicate:guarantor"}},
-			{ObligationID: "obligation:premium", Kind: "payment", ObligorAgentID: "agent:covered", BeneficiaryAgentID: "agent:guarantor",
-				SubjectContentType: "text/plain", Subject: []byte("coverage premium"), Amount: &commerce.AgreementAmount{
-					AssetNamespace: asset.AssetNamespace, AssetIdentifier: asset.AssetIdentifier, AmountAtomic: "100", Unit: asset.Unit},
-				ConfidentialityPolicy: "participants", CancellationPolicy: "before-activation", DisputePolicy: "evidence",
-				SettlementAdapterURI: payoutAdapter.ProfileURI, SettlementParameters: []byte("premium-destination"),
-				AuthorizationPredicateIDs: []string{"predicate:covered"}}},
-		AuthorizationPredicates: []commerce.AgreementAuthorizationPredicate{{PredicateID: "predicate:covered",
-			AuthoritySubject: commerce.AgreementAuthoritySubject{SubjectKind: "agent", SubjectNamespace: "tos.agent", SubjectIdentifier: "agent:covered"},
-			ObligationIDs:    []string{"obligation:premium"}, EvidenceProfileURI: commerce.EvidenceProfileAgentSignature,
-			EvidenceProfileVersion: 1, EvidenceProfileDigest: agreementProfile, ExpiresAtUnix: uint64(now.Add(time.Hour).Unix())},
-			{PredicateID: "predicate:guarantor", AuthoritySubject: commerce.AgreementAuthoritySubject{SubjectKind: "agent",
-				SubjectNamespace: "tos.agent", SubjectIdentifier: "agent:guarantor"}, ObligationIDs: []string{"obligation:coverage", "obligation:payout"},
-				EvidenceProfileURI: firmOfferEvidenceProfile.ProfileURI, EvidenceProfileVersion: uint32(firmOfferEvidenceProfile.ProfileVersion),
-				EvidenceProfileDigest: firmOfferEvidenceProfile.ProfileDigest, ExpiresAtUnix: uint64(now.Add(time.Hour).Unix())}},
-		ValidFromUnix: uint64(now.Add(-time.Minute).Unix()), ExpiresAtUnix: agreementExpiresAt}
+	agreement := commerce.AgentAgreementBody{
+		SchemaVersion: 1, AgreementID: "agreement:coverage", Version: 1,
+		NetworkContext: "tos:test", Participants: []commerce.AgreementParticipant{
+			{AgentID: "agent:covered", Roles: []string{"covered"}},
+			{AgentID: "agent:guarantor", Roles: []string{"guarantor"}},
+		}, TermsContentType: "text/plain", Terms: []byte("fixed benefit coverage"),
+		Obligations: []commerce.AgreementObligation{
+			{
+				ObligationID:       "obligation:coverage",
+				Kind:               "coverage",
+				ObligorAgentID:     "agent:guarantor",
+				BeneficiaryAgentID: "agent:covered",
+				SubjectContentType: "text/plain",
+				Subject: []byte(
+					"guarantee covered work",
+				),
+				ConfidentialityPolicy:     "participants",
+				CancellationPolicy:        "mutual",
+				DisputePolicy:             "evidence",
+				AuthorizationPredicateIDs: []string{"predicate:guarantor"},
+			},
+			{
+				ObligationID:       "obligation:payout",
+				Kind:               "guarantor.payout.template",
+				ObligorAgentID:     "agent:guarantor",
+				BeneficiaryAgentID: "agent:covered",
+				SubjectContentType: "text/plain",
+				Subject:            []byte("conditional coverage payout"),
+				Amount: &commerce.AgreementAmount{
+					AssetNamespace: asset.AssetNamespace, AssetIdentifier: asset.AssetIdentifier,
+					AmountAtomic: "1000", Unit: asset.Unit,
+				},
+				ConfidentialityPolicy: "participants",
+				CancellationPolicy:    "coverage-terms",
+				DisputePolicy:         "evidence",
+				SettlementAdapterURI:  payoutAdapter.ProfileURI,
+				SettlementParameters: []byte(
+					"covered-wallet",
+				),
+				AuthorizationPredicateIDs: []string{"predicate:guarantor"},
+			},
+			{
+				ObligationID: "obligation:premium",
+				Kind:         guarantor.CoverageFeeObligationKindV1,
+				DependsOnObligationIDs: []string{
+					"obligation:coverage",
+				},
+				ObligorAgentID:     "agent:covered",
+				BeneficiaryAgentID: "agent:guarantor",
+				SubjectContentType: "text/plain",
+				Subject:            []byte("coverage premium"),
+				Amount: &commerce.AgreementAmount{
+					AssetNamespace:  asset.AssetNamespace,
+					AssetIdentifier: asset.AssetIdentifier,
+					AmountAtomic:    "100",
+					Unit:            asset.Unit,
+				},
+				ConfidentialityPolicy:     "participants",
+				CancellationPolicy:        "before-activation",
+				DisputePolicy:             "evidence",
+				SettlementAdapterURI:      payoutAdapter.ProfileURI,
+				SettlementParameters:      []byte("premium-destination"),
+				AuthorizationPredicateIDs: []string{"predicate:covered"},
+			},
+		},
+		AuthorizationPredicates: []commerce.AgreementAuthorizationPredicate{
+			{
+				PredicateID: "predicate:covered",
+				AuthoritySubject: commerce.AgreementAuthoritySubject{
+					SubjectKind:       "agent",
+					SubjectNamespace:  "tos.agent",
+					SubjectIdentifier: "agent:covered",
+				},
+				ObligationIDs: []string{
+					"obligation:premium",
+				},
+				EvidenceProfileURI:     commerce.EvidenceProfileAgentSignature,
+				EvidenceProfileVersion: 1,
+				EvidenceProfileDigest:  agreementProfile,
+				ExpiresAtUnix:          uint64(now.Add(time.Hour).Unix()),
+			},
+			{
+				PredicateID: "predicate:guarantor",
+				AuthoritySubject: commerce.AgreementAuthoritySubject{
+					SubjectKind:      "agent",
+					SubjectNamespace: "tos.agent", SubjectIdentifier: "agent:guarantor",
+				},
+				ObligationIDs:          []string{"obligation:coverage", "obligation:payout"},
+				EvidenceProfileURI:     firmOfferEvidenceProfile.ProfileURI,
+				EvidenceProfileVersion: uint32(firmOfferEvidenceProfile.ProfileVersion),
+				EvidenceProfileDigest:  firmOfferEvidenceProfile.ProfileDigest,
+				ExpiresAtUnix:          uint64(now.Add(time.Hour).Unix()),
+			},
+		},
+		ValidFromUnix: uint64(now.Add(-time.Minute).Unix()), ExpiresAtUnix: agreementExpiresAt,
+	}
 	if collateralized {
 		// The collateral obligation is the Guarantor's, under its predicate.
 		agreement.Obligations = append([]commerce.AgreementObligation{{ObligationID: testCollateralObligationID,
@@ -777,19 +859,42 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 			WriterFenceAuthorityID: "authority:owner", WriterGenerationHighWaterProfile: ref("a", "writer-high-water"),
 			ActionResolutionProfile: ref("b", "action-resolution"), AdmissionStateDomainDigest: stateDomain})
 	}
-	stageBinding := guarantor.GuarantorStageActionAuthorityBindingV1{SchemaVersion: 1,
-		AuthorityDomainDigest: digest("f"), Stages: stageEntries}
-	terms := guarantor.CoverageTermsV1{SchemaVersion: 1, CoverageID: digest("3"), CoverageVersion: 1,
-		ServiceProfileDigest: profileDigest, QuoteRequestDigest: mustGuarantorQuoteDigest(t, quote), GuarantorAgentID: "agent:guarantor",
-		CoveredPartyAgentID: "agent:covered", BeneficiaryAgentID: "agent:covered", PermittedClaimantSubjects: []string{"agent:covered"},
-		UnderlyingAgreementBodyDigest: requestBody.UnderlyingAgreementBodyDigest, CoveredObligationIDs: requestBody.CoveredObligationIDs,
-		CoverageCategory: requested.CoverageCategory, BenefitKind: requested.BenefitKind, SelectedAssuranceLevel: requested.SelectedAssuranceLevel,
-		CoverageAsset: asset, MaximumAggregatePayout: requested.RequestedAggregatePayout, MaximumPerClaim: requested.RequestedPerClaim,
-		BenefitCalculationProfile: ref("d", "benefit-calculation"),
-		MaximumClaims:             2, ClaimClosureCapacity: capacity, CoverageStartsAtUnix: requested.RequestedCoverageStartsAtUnix,
-		CoverageEndsAtUnix: requested.RequestedCoverageEndsAtUnix, ClaimFilingEndsAtUnix: requested.RequestedClaimFilingEndsAtUnix,
-		ReviewDeadlineSeconds: 60, ChallengeWindowSeconds: 60, NonterminalResolutionWindowSeconds: 60,
-		SuccessorDecisionWindowSeconds: 60, PayoutDeadlineSeconds: 60, AdapterRecoveryWindowSeconds: 60,
+	stageBinding := guarantor.GuarantorStageActionAuthorityBindingV1{
+		SchemaVersion:         1,
+		AuthorityDomainDigest: digest("f"), Stages: stageEntries,
+	}
+	terms := guarantor.CoverageTermsV1{
+		SchemaVersion:                      1,
+		CoverageID:                         mustGuarantorCoverageID(t, quote),
+		CoverageVersion:                    1,
+		ClaimIngressResolutionGraceSeconds: requested.MaximumClaimIngressResolutionGraceSeconds,
+		AcceptanceProcessingGraceSeconds:   profile.AdmissionLimits.MaximumAcceptanceProcessingGraceSeconds,
+		ServiceProfileDigest:               profileDigest,
+		QuoteRequestDigest:                 mustGuarantorQuoteDigest(t, quote),
+		GuarantorAgentID:                   "agent:guarantor",
+		CoveredPartyAgentID:                "agent:covered",
+		BeneficiaryAgentID:                 "agent:covered",
+		PermittedClaimantSubjects:          []string{"agent:covered"},
+		UnderlyingAgreementBodyDigest:      requestBody.UnderlyingAgreementBodyDigest,
+		CoveredObligationIDs:               requestBody.CoveredObligationIDs,
+		CoverageCategory:                   requested.CoverageCategory,
+		BenefitKind:                        requested.BenefitKind,
+		SelectedAssuranceLevel:             requested.SelectedAssuranceLevel,
+		CoverageAsset:                      asset,
+		MaximumAggregatePayout:             requested.RequestedAggregatePayout,
+		MaximumPerClaim:                    requested.RequestedPerClaim,
+		BenefitCalculationProfile:          ref("d", "benefit-calculation"),
+		MaximumClaims:                      2,
+		ClaimClosureCapacity:               capacity,
+		CoverageStartsAtUnix:               requested.RequestedCoverageStartsAtUnix,
+		CoverageEndsAtUnix:                 requested.RequestedCoverageEndsAtUnix,
+		ClaimFilingEndsAtUnix:              requested.RequestedClaimFilingEndsAtUnix,
+		ReviewDeadlineSeconds:              60,
+		ChallengeWindowSeconds:             60,
+		NonterminalResolutionWindowSeconds: 60,
+		SuccessorDecisionWindowSeconds:     60,
+		PayoutDeadlineSeconds:              60,
+		AdapterRecoveryWindowSeconds:       60,
 		NonActivationReasonRules: []guarantor.CoverageNonActivationReasonRuleV1{
 			{Reason: "activation_window_expired", EvidenceMode: "deadline_only"},
 			{Reason: "mutually_cancelled", EvidenceMode: "agreement_predicates", CancellationAuthorizationPredicateIDs: []string{"predicate:covered", "predicate:guarantor"}},
@@ -979,10 +1084,23 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	if err != nil || directRequest.SchemaVersion != 1 || directRequest.NetworkID != "tos:test" || directRequest.NetworkDomainDigest != "" {
 		t.Fatalf("direct Guarantor payout selected the wrong network identity: request=%#v err=%v", directRequest, err)
 	}
-	issueInput := GuarantorIssueOfferInput{Request: quote,
-		ProfileArtifact: profileArtifact, Agreement: agreement, Terms: terms, CoverageObligationID: "obligation:coverage",
-		IssuedAtUnix: uint64(now.Unix()), AcceptByUnix: uint64(now.Add(5 * time.Minute).Unix()),
-		ReservationExpiresAtUnix: uint64(now.Add(6 * time.Minute).Unix()), ExpiresAtUnix: uint64(now.Add(10 * time.Minute).Unix())}
+	if err = guarantor.ValidateCoverageTerms(terms); err != nil {
+		t.Fatalf("fixture coverage terms: %v", err)
+	}
+	if err = guarantor.ValidateCoverageTermsAgainstServiceProfile(terms, profile); err != nil {
+		t.Fatalf("fixture coverage terms/profile: %v", err)
+	}
+	issueInput := GuarantorIssueOfferInput{
+		Request:                  quote,
+		ProfileArtifact:          profileArtifact,
+		Agreement:                agreement,
+		Terms:                    terms,
+		CoverageObligationID:     "obligation:coverage",
+		IssuedAtUnix:             uint64(now.Unix()),
+		AcceptByUnix:             uint64(now.Add(time.Minute).Unix()),
+		ReservationExpiresAtUnix: requested.RequestedCoverageStartsAtUnix,
+		ExpiresAtUnix:            requested.RequestedCoverageStartsAtUnix,
+	}
 	if process != nil {
 		process.drive(t, guarantorKillFixture{
 			now: now, coordinator: &coordinator, authority: authority, fence: fence, issueInput: issueInput,
@@ -994,8 +1112,9 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		return
 	}
 	coordinator.Authority = &failAfterReservationEconomicAuthority{EconomicAuthority: authority, failOnce: true}
-	if _, _, crashErr := coordinator.IssueFirmOffer(context.Background(), issueInput, fence); crashErr == nil {
-		t.Fatal("firm-offer issuance did not surface the injected post-reservation crash")
+	if _, _, crashErr := coordinator.IssueFirmOffer(context.Background(), issueInput, fence); crashErr == nil ||
+		!strings.Contains(crashErr.Error(), "injected crash after atomic exposure reservation") {
+		t.Fatalf("firm-offer issuance did not reach the injected post-reservation crash: %v", crashErr)
 	}
 	coordinator.Authority = authority
 	// The process restarts after the crash, with the firm-offer issuance plan
@@ -1024,8 +1143,8 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		context.Background(),
 		guarantor.AuthorizationStatementV1{
 			SchemaVersion:    1,
-			AuthoritySubject: "agent:covered", ProfileURI: ref("d", "request-authority").ProfileURI, ProfileVersion: 1,
-			ProfileDigest: ref("d", "request-authority").ProfileDigest, AuthorizedObjectKind: "coverage-quote-request",
+			AuthoritySubject: "agent:covered", ProfileURI: requestProfile.ProfileURI, ProfileVersion: 1,
+			ProfileDigest: requestProfile.ProfileDigest, AuthorizedObjectKind: "coverage-quote-request",
 			AuthorizedBodyDigest: requestBodyDigest2, ValidationTimeUnix: requestBody2.CreatedAtUnix,
 		},
 		"tos.service.agent-guarantor-quote-request-signature.v1",
@@ -1049,16 +1168,16 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		t.Fatal(err)
 	}
 	terms2 := terms
-	terms2.CoverageID = digest("e")
+	terms2.CoverageID = mustGuarantorCoverageID(t, quote2)
 	terms2.QuoteRequestDigest = mustGuarantorQuoteDigest(t, quote2)
 	terms2.CoverageStateDomainDigest = digest("0")
 	expiringInput := GuarantorIssueOfferInput{
 		Request: quote2, ProfileArtifact: profileArtifact, Agreement: agreement2, Terms: terms2,
 		CoverageObligationID:     "obligation:coverage",
 		IssuedAtUnix:             uint64(now.Add(time.Second).Unix()),
-		AcceptByUnix:             uint64(now.Add(2 * time.Minute).Unix()),
-		ReservationExpiresAtUnix: uint64(now.Add(10 * time.Minute).Unix()),
-		ExpiresAtUnix:            uint64(now.Add(15 * time.Minute).Unix()),
+		AcceptByUnix:             uint64(now.Add(time.Minute).Unix()),
+		ReservationExpiresAtUnix: requested.RequestedCoverageStartsAtUnix,
+		ExpiresAtUnix:            requested.RequestedCoverageStartsAtUnix,
 	}
 	// This issuance stops after the journal has issued the offer and before
 	// the authority's terminal transition: the plan is stored, the offer is
@@ -1151,7 +1270,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		agreementEvidence = append(agreementEvidence, evidenceItem)
 	}
 	firmOfferEvidence, err := guarantor.NewFirmOfferAgreementEvidenceV1(offer, agreement, resolver, resolver,
-		underlyingResolver, baseAgreementVerifier, now.Add(time.Minute))
+		underlyingResolver, baseAgreementVerifier, now.Add(30*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1167,8 +1286,11 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	acceptanceBody := guarantor.CoverageAcceptanceRequestBodyV1{SchemaVersion: 1, CoverageAgreementBodyDigest: agreementDigest,
 		AuthorizedFirmOfferEnvelopeDigest: offerDigest, CompleteAuthorizationEvidenceSetDigest: evidenceSetDigest,
 		AcceptingSubject: "agent:covered", SubmissionAuthorizationProfile: commerce.ProfileRefV1{
-			ProfileURI: commerce.EvidenceProfileAgentSignature, ProfileVersion: 1, ProfileDigest: agreementProfile},
-		CreatedAtUnix: uint64(now.Add(time.Minute).Unix()), ExpiresAtUnix: uint64(now.Add(4 * time.Minute).Unix())}
+			ProfileURI: commerce.EvidenceProfileAgentSignature, ProfileVersion: 1, ProfileDigest: agreementProfile,
+		},
+		CreatedAtUnix: uint64(now.Add(30 * time.Second).Unix()),
+		ExpiresAtUnix: requested.RequestedCoverageStartsAtUnix,
+	}
 	acceptanceBodyDigest, _ := codec.Digest("tos.service.agent-guarantor-acceptance-request-body.v1", acceptanceBody)
 	acceptanceAuthorization, _ := guarantor.SignObjectAuthorization(
 		context.Background(),
@@ -1177,7 +1299,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 			AuthoritySubject: "agent:covered", ProfileURI: acceptanceBody.SubmissionAuthorizationProfile.ProfileURI,
 			ProfileVersion: 1, ProfileDigest: acceptanceBody.SubmissionAuthorizationProfile.ProfileDigest,
 			AuthorizedObjectKind: "coverage-acceptance-request", AuthorizedBodyDigest: acceptanceBodyDigest,
-			ValidationTimeUnix: uint64(now.Add(time.Minute).Unix()),
+			ValidationTimeUnix: uint64(now.Add(30 * time.Second).Unix()),
 		},
 		"tos.service.agent-guarantor-acceptance-request-signature.v1",
 		testAuthorityCustody,
@@ -1190,11 +1312,17 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		AuthorizationEvidenceSet: evidenceSet,
 		Authorizations:           []guarantor.ProfileQualifiedObjectAuthorizationV1{acceptanceAuthorization},
 	}
-	authority.now = func() time.Time { return now.Add(time.Minute) }
-	acceptanceEvent, err := guarantor.BuildCommerceProfileEventV1(context.Background(), "acceptance-request", acceptance,
-		guarantor.CommerceEventContextV1{AgreementBodyDigest: agreementDigest, ObligationIDs: []string{"obligation:coverage"},
-			CreatedAtUnix: uint64(now.Add(time.Minute).Unix()), ExpiresAtUnix: acceptanceBody.ExpiresAtUnix},
-		guarantorImmutablePublisher{})
+	authority.now = func() time.Time { return now.Add(30 * time.Second) }
+	acceptanceEvent, err := guarantor.BuildCommerceProfileEventV1(
+		context.Background(),
+		"acceptance-request",
+		acceptance,
+		guarantor.CommerceEventContextV1{
+			AgreementBodyDigest: agreementDigest, ObligationIDs: []string{"obligation:coverage"},
+			CreatedAtUnix: uint64(now.Add(30 * time.Second).Unix()), ExpiresAtUnix: acceptanceBody.ExpiresAtUnix,
+		},
+		guarantorImmutablePublisher{},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1604,10 +1732,29 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		}
 		coverageClosedAt := now.Add(45 * time.Minute)
 		authority.now = func() time.Time { return coverageClosedAt }
-		closed, err := coordinator.CloseCoverage(ctx, GuarantorCloseCoverageInput{Offer: offer,
-			ActivationEvidence: activation}, fence)
+		portfolioBefore, _, reservationsBefore := authority.Snapshot()
+		closeInput := GuarantorCloseCoverageInput{Offer: offer, ActivationEvidence: activation}
+		pending, closeErr := coordinator.CloseCoverage(ctx, closeInput, fence)
+		portfolioAfter, _, reservationsAfter := authority.Snapshot()
+		if closeErr == nil || !strings.Contains(closeErr.Error(), "exposure release is not due") ||
+			pending.TerminalClaimSet.Body.ReleaseNotBeforeUnix != terms.CollateralTerms.ReleaseNotBeforeUnix ||
+			portfolioBefore != portfolioAfter || !sameJSON(reservationsBefore, reservationsAfter) {
+			t.Fatalf("collateral guard did not retain the reserved portfolio: %v", closeErr)
+		}
+		authority.now = func() time.Time { return coverageClosedAt.Add(time.Second) }
+		_, retryErr := coordinator.CloseCoverage(ctx, closeInput, fence)
+		retryRevision, _, retryReservations := authority.Snapshot()
+		if retryErr == nil || !strings.Contains(retryErr.Error(), "exposure release is not due") ||
+			retryRevision != portfolioBefore || !sameJSON(reservationsBefore, retryReservations) {
+			t.Fatalf("resumed collateral guard did not retain the reserved portfolio: %v", retryErr)
+		}
+		coverageClosedAt = time.Unix(int64(terms.CollateralTerms.ReleaseNotBeforeUnix), 0).Add(time.Second)
+		authority.now = func() time.Time { return coverageClosedAt }
+		restartWriter()
+		closed, err := coordinator.CloseCoverage(ctx, closeInput, fence)
 		if err != nil || closed.CoverageResolution.Body.TerminalState != "closed" {
-			t.Fatalf("close the collateralized coverage: state=%q err=%v", closed.CoverageResolution.Body.TerminalState, err)
+			t.Fatalf("close the collateralized coverage after its guard: state=%q err=%v",
+				closed.CoverageResolution.Body.TerminalState, err)
 		}
 		check.run(t, "closure", func(resolver guarantor.AuthorityKeyResolver) error {
 			return guarantor.VerifyTerminalClaimSetV1(closed.TerminalClaimSet, offer, coordinator.AgreementVerifier,
@@ -1618,6 +1765,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		// so cancellation runs on a second collateralized coverage with its own
 		// lock, on the same logical clock as the first.
 		authority.now = func() time.Time { return now }
+		restartWriter()
 		fence, err = authority.AcquireWriter(ctx, "instance:collateral-cancellation", scope, time.Hour)
 		if err != nil {
 			t.Fatal(err)
@@ -1625,7 +1773,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		cancelRequestBody := requestBody
 		cancelRequestBody.RequestID = "request:coverage:collateral-cancellation"
 		cancelRequestBody.CreatedAtUnix = uint64(now.Add(3 * time.Second).Unix())
-		cancelQuote := signGuarantorTestQuote(t, cancelRequestBody, requested, ref("d", "request-authority"), coveredKey)
+		cancelQuote := signGuarantorTestQuote(t, cancelRequestBody, requested, requestProfile, coveredKey)
 		cancelAgreement := agreement
 		cancelAgreement.AuthorizationPredicates = append([]commerce.AgreementAuthorizationPredicate(nil),
 			agreement.AuthorizationPredicates...)
@@ -1639,13 +1787,26 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		}
 		cancelAgreementDigest, _ := commerce.AgreementBodyDigest(cancelAgreement)
 		cancelTerms := terms
-		cancelTerms.CoverageID, cancelTerms.CoverageStateDomainDigest = digest("d"), digest("c")
+		cancelTerms.CoverageID, cancelTerms.CoverageStateDomainDigest = mustGuarantorCoverageID(
+			t,
+			cancelQuote,
+		), digest(
+			"c",
+		)
 		cancelTerms.QuoteRequestDigest = mustGuarantorQuoteDigest(t, cancelQuote)
-		cancelOffer, _, err := coordinator.IssueFirmOffer(ctx, GuarantorIssueOfferInput{Request: cancelQuote,
-			ProfileArtifact: profileArtifact, Agreement: cancelAgreement, Terms: cancelTerms,
-			CoverageObligationID: "obligation:coverage", IssuedAtUnix: uint64(now.Add(3 * time.Second).Unix()),
-			AcceptByUnix: uint64(now.Add(time.Minute).Unix()), ReservationExpiresAtUnix: uint64(now.Add(6 * time.Minute).Unix()),
-			ExpiresAtUnix: uint64(now.Add(10 * time.Minute).Unix())}, fence)
+		cancelOffer, _, err := coordinator.IssueFirmOffer(ctx, GuarantorIssueOfferInput{
+			Request:              cancelQuote,
+			ProfileArtifact:      profileArtifact,
+			Agreement:            cancelAgreement,
+			Terms:                cancelTerms,
+			CoverageObligationID: "obligation:coverage",
+			IssuedAtUnix:         uint64(now.Add(3 * time.Second).Unix()),
+			AcceptByUnix: uint64(
+				now.Add(time.Minute).Unix(),
+			),
+			ReservationExpiresAtUnix: requested.RequestedCoverageStartsAtUnix,
+			ExpiresAtUnix:            requested.RequestedCoverageStartsAtUnix,
+		}, fence)
 		if err != nil {
 			t.Fatalf("issue the cancellable collateralized offer: %v", err)
 		}
@@ -1716,13 +1877,12 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		FullEligibleBenefitAmount: commerce.AtomicAmountV1{Asset: asset, AmountAtomic: "400"}}
 	policyApplicationDigest, _ := guarantor.ClaimDecisionPolicyApplicationDigestV1(policyApplication)
 	disputed := scenario == guarantorNonterminalFallback || scenario == guarantorLateFromDisputedFallback ||
-		scenario == guarantorLateBeforeOrdinaryDeadline
+		scenario == guarantorTooLateForOrdinaryDecision
 	// The decision is made three minutes in and admitted a minute later,
-	// except where its resolution window must still be open at a late filing
-	// close: there it is made and admitted ten seconds before the terminal
-	// resolution deadline.
+	// except for the deliberately too-late case, which must be refused for
+	// insufficient remaining continuation budget.
 	decidedAt, decisionAdmittedAt := now.Add(3*time.Minute), now.Add(4*time.Minute)
-	if scenario == guarantorLateBeforeOrdinaryDeadline {
+	if scenario == guarantorTooLateForOrdinaryDecision {
 		decidedAt = time.Unix(int64(terms.TerminalResolutionDeadlineUnix)-10, 0).UTC()
 		decisionAdmittedAt = decidedAt
 	}
@@ -2073,6 +2233,18 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		Authorizations: []guarantor.ProfileQualifiedObjectAuthorizationV1{decisionAuthorization}}
 	authority.now = func() time.Time { return decisionAdmittedAt }
 	decisionInput := GuarantorAdmitDecisionInput{AgreementDigest: agreementDigest, Decision: decision}
+	if scenario == guarantorTooLateForOrdinaryDecision {
+		_, refusal := coordinator.AdmitClaimDecision(context.Background(), decisionInput, fence)
+		if refusal == nil ||
+			!strings.Contains(refusal.Error(), "leaves no room to close by the terminal resolution deadline") {
+			t.Fatalf("late ordinary decision was not refused for its continuation budget: %v", refusal)
+		}
+		position, readErr := coordinator.coveragePosition(agreementDigest)
+		if readErr != nil || position.DecisionAdmissionReceipts[claimID].Body.SchemaVersion != 0 {
+			t.Fatalf("late ordinary decision was committed: %v", readErr)
+		}
+		return
+	}
 	decisionAdmission := requireCommittedGuarantorReceiptReplays(t, "admitting the claim decision", &coordinator,
 		authority, restartWriter, 1, stopsPrepared, func() (GuarantorDecisionAdmissionResult, error) {
 			return coordinator.AdmitClaimDecision(context.Background(), decisionInput, fence)
@@ -2150,66 +2322,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 		if head.ResolutionDueAtUnix == 0 {
 			t.Fatal("disputed decision opened no resolution window")
 		}
-		if scenario == guarantorLateBeforeOrdinaryDeadline {
-			ctx := context.Background()
-			// The writer is acquired one second before the filing close, so the
-			// refusal at that second is the trigger's and not a stale writer's.
-			beforeClose := time.Unix(int64(terms.TerminalResolutionDeadlineUnix)+19, 0).UTC()
-			authority.now = func() time.Time { return beforeClose }
-			lateFence, err := authority.AcquireWriter(ctx, "instance:late-trigger", scope, time.Hour)
-			if err != nil {
-				t.Fatal(err)
-			}
-			closedAt := beforeClose.Add(time.Second)
-			authority.now = func() time.Time { return closedAt }
-			if _, closeErr := coordinator.CloseCoverage(ctx, GuarantorCloseCoverageInput{Offer: offer,
-				ActivationEvidence: activation}, lateFence); closeErr == nil {
-				t.Fatal("coverage closed with a disputed claim")
-			}
-			position, err := coordinator.coveragePosition(agreementDigest)
-			if err != nil {
-				t.Fatal(err)
-			}
-			filing := position.FilingCloseReceipt
-			if filing == nil || filing.Body.ClosedAtUnix != uint64(closedAt.Unix()) ||
-				filing.Body.ClosedAtUnix <= terms.TerminalResolutionDeadlineUnix ||
-				filing.Body.ClosedAtUnix >= head.ResolutionDueAtUnix {
-				t.Fatalf("the late filing close is not inside the disputed head's open resolution window: %#v due=%d",
-					filing, head.ResolutionDueAtUnix)
-			}
-			lateInput := GuarantorAdmitInitialFallbackInput{AgreementDigest: agreementDigest, ClaimID: claimID,
-				LateFilingReceipt: filing}
-			// One second before the filing close the late trigger has not fired.
-			authority.now = func() time.Time { return beforeClose }
-			if _, err := coordinator.AdmitInitialFallbackDecision(ctx, lateInput, lateFence); err == nil ||
-				!strings.Contains(err.Error(), "Guarantor fallback deadline has not elapsed") {
-				t.Fatalf("a late-recovery fallback before its filing close was not refused by its trigger: %v", err)
-			}
-			// The ordinary fallback keeps its own trigger: at the filing close
-			// the head's resolution deadline has not passed.
-			authority.now = func() time.Time { return closedAt }
-			if _, err := coordinator.AdmitInitialFallbackDecision(ctx, GuarantorAdmitInitialFallbackInput{
-				AgreementDigest: agreementDigest, ClaimID: claimID}, lateFence); err == nil ||
-				!strings.Contains(err.Error(), "Guarantor fallback deadline has not elapsed") {
-				t.Fatalf("an ordinary fallback before the head's resolution deadline was not refused: %v", err)
-			}
-			// At the filing close the late-recovery fallback is admitted, with
-			// the head's resolution deadline still ahead.
-			late, err := coordinator.AdmitInitialFallbackDecision(ctx, lateInput, lateFence)
-			if err != nil || late.Receipt.Body.DecisionPath != "late_recovery_terminal_fallback" ||
-				late.Receipt.Body.PriorClaimState != "disputed" ||
-				late.Receipt.Body.FallbackTriggerCutoffUnix != filing.Body.ClosedAtUnix ||
-				late.Receipt.Body.AdmittedAtUnix != filing.Body.ClosedAtUnix ||
-				late.Receipt.Body.AdmittedAtUnix >= head.ResolutionDueAtUnix {
-				t.Fatalf("admit a late-recovery fallback at its filing close, before the head's resolution deadline: "+
-					"resolution=%#v err=%v", late.Resolution, err)
-			}
-			if err := guarantor.VerifyClaimDecisionAdmissionReceiptV1(late.Receipt, terms, coordinator.AgreementVerifier,
-				coordinator.resolverFor(agreementDigest), authority, closedAt); err != nil {
-				t.Fatalf("the late fallback admitted at its filing close is not portable: %v", err)
-			}
-			return
-		}
+
 		if scenario == guarantorLateFromDisputedFallback {
 			// Claim filing closes late while the claim is still disputed; the
 			// late-recovery fallback replaces the disputed head in the journal.
@@ -2461,7 +2574,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	nonActivationRequestBody.RequestID = "request:coverage:non-activation"
 	nonActivationRequestBody.CreatedAtUnix = uint64(now.Add(2 * time.Second).Unix())
 	nonActivationQuote := signGuarantorTestQuote(t, nonActivationRequestBody, requested,
-		ref("d", "request-authority"), coveredKey)
+		requestProfile, coveredKey)
 	nonActivationAgreement := agreement
 	nonActivationAgreement.AuthorizationPredicates = append([]commerce.AgreementAuthorizationPredicate(nil), agreement.AuthorizationPredicates...)
 	nonActivationAgreement.AgreementID = "agreement:coverage:non-activation"
@@ -2474,14 +2587,26 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	}
 	nonActivationAgreementDigest, _ := commerce.AgreementBodyDigest(nonActivationAgreement)
 	nonActivationTerms := terms
-	nonActivationTerms.CoverageID = digest("f")
+	nonActivationTerms.CoverageID = mustGuarantorCoverageID(t, nonActivationQuote)
 	nonActivationTerms.QuoteRequestDigest = mustGuarantorQuoteDigest(t, nonActivationQuote)
 	nonActivationTerms.CoverageStateDomainDigest = digest("e")
-	nonActivationOffer, nonActivationResolution, err := coordinator.IssueFirmOffer(context.Background(), GuarantorIssueOfferInput{
-		Request: nonActivationQuote, ProfileArtifact: profileArtifact, Agreement: nonActivationAgreement,
-		Terms: nonActivationTerms, CoverageObligationID: "obligation:coverage", IssuedAtUnix: uint64(now.Add(2 * time.Second).Unix()),
-		AcceptByUnix: uint64(now.Add(time.Minute).Unix()), ReservationExpiresAtUnix: uint64(now.Add(6 * time.Minute).Unix()),
-		ExpiresAtUnix: uint64(now.Add(10 * time.Minute).Unix())}, fence)
+	nonActivationOffer, nonActivationResolution, err := coordinator.IssueFirmOffer(
+		context.Background(),
+		GuarantorIssueOfferInput{
+			Request:              nonActivationQuote,
+			ProfileArtifact:      profileArtifact,
+			Agreement:            nonActivationAgreement,
+			Terms:                nonActivationTerms,
+			CoverageObligationID: "obligation:coverage",
+			IssuedAtUnix:         uint64(now.Add(2 * time.Second).Unix()),
+			AcceptByUnix: uint64(
+				now.Add(time.Minute).Unix(),
+			),
+			ReservationExpiresAtUnix: requested.RequestedCoverageStartsAtUnix,
+			ExpiresAtUnix:            requested.RequestedCoverageStartsAtUnix,
+		},
+		fence,
+	)
 	if err != nil || nonActivationResolution.State != commerce.ActionTerminal {
 		t.Fatalf("issue non-activation offer: state=%s err=%v", nonActivationResolution.State, err)
 	}
@@ -2605,7 +2730,7 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	cancellationRequestBody.RequestID = "request:coverage:cancellation"
 	cancellationRequestBody.CreatedAtUnix = uint64(now.Add(3 * time.Second).Unix())
 	cancellationQuote := signGuarantorTestQuote(t, cancellationRequestBody, requested,
-		ref("d", "request-authority"), coveredKey)
+		requestProfile, coveredKey)
 	cancellationAgreement := agreement
 	cancellationAgreement.AuthorizationPredicates = append([]commerce.AgreementAuthorizationPredicate(nil), agreement.AuthorizationPredicates...)
 	cancellationAgreement.AgreementID = "agreement:coverage:cancellation"
@@ -2618,14 +2743,26 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	}
 	cancellationAgreementDigest, _ := commerce.AgreementBodyDigest(cancellationAgreement)
 	cancellationTerms := terms
-	cancellationTerms.CoverageID = digest("d")
+	cancellationTerms.CoverageID = mustGuarantorCoverageID(t, cancellationQuote)
 	cancellationTerms.QuoteRequestDigest = mustGuarantorQuoteDigest(t, cancellationQuote)
 	cancellationTerms.CoverageStateDomainDigest = digest("c")
-	cancellationOffer, cancellationResolution, err := coordinator.IssueFirmOffer(context.Background(), GuarantorIssueOfferInput{
-		Request: cancellationQuote, ProfileArtifact: profileArtifact, Agreement: cancellationAgreement,
-		Terms: cancellationTerms, CoverageObligationID: "obligation:coverage", IssuedAtUnix: uint64(now.Add(3 * time.Second).Unix()),
-		AcceptByUnix: uint64(now.Add(time.Minute).Unix()), ReservationExpiresAtUnix: uint64(now.Add(6 * time.Minute).Unix()),
-		ExpiresAtUnix: uint64(now.Add(10 * time.Minute).Unix())}, fence)
+	cancellationOffer, cancellationResolution, err := coordinator.IssueFirmOffer(
+		context.Background(),
+		GuarantorIssueOfferInput{
+			Request:              cancellationQuote,
+			ProfileArtifact:      profileArtifact,
+			Agreement:            cancellationAgreement,
+			Terms:                cancellationTerms,
+			CoverageObligationID: "obligation:coverage",
+			IssuedAtUnix:         uint64(now.Add(3 * time.Second).Unix()),
+			AcceptByUnix: uint64(
+				now.Add(time.Minute).Unix(),
+			),
+			ReservationExpiresAtUnix: requested.RequestedCoverageStartsAtUnix,
+			ExpiresAtUnix:            requested.RequestedCoverageStartsAtUnix,
+		},
+		fence,
+	)
 	if err != nil || cancellationResolution.State != commerce.ActionTerminal {
 		t.Fatalf("issue cancellable offer: state=%s err=%v", cancellationResolution.State, err)
 	}
@@ -2741,12 +2878,12 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 	requireAcceptanceIsRejectedOnlyWhilePrepared(t, &coordinator, restartWriter, func() commerce.WriterFence {
 		return fence
 	}, func(
-		name string, issuedAt time.Time, coverageID, stateDomain string,
+		name string, issuedAt time.Time, _, stateDomain string,
 	) (commerce.AgentAgreementBody, guarantor.AuthorizedFirmCoverageOfferV1) {
 		body := requestBody
 		body.RequestID = "request:coverage:" + name
 		body.CreatedAtUnix = uint64(issuedAt.Unix())
-		quote := signGuarantorTestQuote(t, body, requested, ref("d", "request-authority"), coveredKey)
+		quote := signGuarantorTestQuote(t, body, requested, requestProfile, coveredKey)
 		offerAgreement := agreement
 		offerAgreement.AuthorizationPredicates = append([]commerce.AgreementAuthorizationPredicate(nil),
 			agreement.AuthorizationPredicates...)
@@ -2759,14 +2896,14 @@ func runGuarantorProviderLifecycleIn(t *testing.T, scenario guarantorFallbackSce
 			t.Fatal(prepareErr)
 		}
 		offerTerms := terms
-		offerTerms.CoverageID, offerTerms.CoverageStateDomainDigest = coverageID, stateDomain
+		offerTerms.CoverageID, offerTerms.CoverageStateDomainDigest = mustGuarantorCoverageID(t, quote), stateDomain
 		offerTerms.QuoteRequestDigest = mustGuarantorQuoteDigest(t, quote)
 		issued, issuedResolution, issueErr := coordinator.IssueFirmOffer(context.Background(), GuarantorIssueOfferInput{
 			Request: quote, ProfileArtifact: profileArtifact, Agreement: offerAgreement, Terms: offerTerms,
 			CoverageObligationID: "obligation:coverage", IssuedAtUnix: uint64(issuedAt.Unix()),
 			AcceptByUnix:             uint64(now.Add(time.Minute).Unix()),
-			ReservationExpiresAtUnix: uint64(now.Add(6 * time.Minute).Unix()),
-			ExpiresAtUnix:            uint64(now.Add(10 * time.Minute).Unix()),
+			ReservationExpiresAtUnix: requested.RequestedCoverageStartsAtUnix,
+			ExpiresAtUnix:            requested.RequestedCoverageStartsAtUnix,
 		}, fence)
 		if issueErr != nil || issuedResolution.State != commerce.ActionTerminal {
 			t.Fatalf("issue the %s offer: state=%s err=%v", name, issuedResolution.State, issueErr)
@@ -3004,6 +3141,15 @@ func deriveGuarantorTestDeadlines(t *testing.T, capacity guarantor.ClaimClosureC
 	return guarantorTestDeadlines{terminalResolution: lateIngress - lateIngressWindowSeconds,
 		lateIngressWindowSeconds: lateIngressWindowSeconds, lateIngressRecovery: lateIngress,
 		lateRecoveryTerminal: hardEffectDeadline}
+}
+
+func mustGuarantorCoverageID(t *testing.T, request guarantor.AuthorizedCoverageQuoteRequestV1) string {
+	t.Helper()
+	id, err := guarantor.CoverageID(request.Body.GuarantorAgentID, mustGuarantorQuoteDigest(t, request))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 func mustGuarantorQuoteDigest(t *testing.T, request guarantor.AuthorizedCoverageQuoteRequestV1) string {

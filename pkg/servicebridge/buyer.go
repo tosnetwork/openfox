@@ -21,6 +21,7 @@ import (
 	"github.com/tosnetwork/ai/protocol/pkg/buyersdk"
 	"github.com/tosnetwork/ai/protocol/pkg/nativecore"
 	"github.com/tosnetwork/ai/protocol/pkg/quoteexchange"
+	"github.com/tosnetwork/ai/protocol/pkg/railwork"
 	"github.com/tosnetwork/ai/protocol/pkg/serviceactor"
 	"google.golang.org/protobuf/proto"
 )
@@ -46,13 +47,10 @@ const (
 
 const purchaseRecordSchema = "tos.openfox.rail-purchase.v1"
 
-// ErrProviderUnreachable reports a purchase refused before anything is paid
-// because the task could not be delivered to the provider: it is not a
-// direct peer, no Messenger is configured, and no verified key card of it
-// is held for the relays (from an offer file or a gateway Quote).
-var ErrProviderUnreachable = errors.New("servicebridge: the provider cannot be reached, so nothing is paid: it is " +
-	"not a direct peer, no Messenger is configured, and no verified key card of it is held (take an offer file, " +
-	"or a Quote from a gateway that serves the provider's card)")
+// ErrProviderUnreachable reports a purchase refused before payment because
+// it has neither a direct peer nor a usable V2 relay route.
+var ErrProviderUnreachable = errors.New("servicebridge: no usable route to the provider, so nothing was paid; " +
+	"configure a direct peer or check the provider's V2 reachability hint, key card and relay URLs")
 
 func terminalPurchase(phase string) bool {
 	switch phase {
@@ -133,7 +131,9 @@ type BuyerConfig struct {
 	Courier  *Courier
 	// RelayKeys, when the node has a relay carrier, supplies the buyer's own
 	// key card for each task.
-	RelayKeys *RelayKeys
+	RelayKeys ownCards
+	Contacts  contactIssuer
+	Report    func(string, error)
 	// Cards, when the node has a relay carrier, takes the provider's key
 	// card from a result of one of this buyer's purchases.
 	Cards     *PeerCards
@@ -389,8 +389,8 @@ func (b *Buyer) Buy(ctx context.Context, capabilityID, version string, archive [
 	}
 	// Nothing is paid for a task that could not be delivered: the call
 	// would only lead to a refund.
-	if route, known := b.config.Courier.Route(provider); known && route == RouteNone {
-		return PurchaseRecord{}, fmt.Errorf("%w (provider %s)", ErrProviderUnreachable, provider)
+	if routeErr := b.config.Courier.checkPaidRoute(ctx, provider); routeErr != nil {
+		return PurchaseRecord{}, fmt.Errorf("%w (provider %s): %w", ErrProviderUnreachable, provider, routeErr)
 	}
 	costs, err := QuoteCosts(
 		validated.Rail.Price,
@@ -578,6 +578,17 @@ func (b *Buyer) HandleResult(ctx context.Context, message Message) error {
 	if err := b.learnProviderCard(ctx, &record, result.Header.ProviderKeyCard); err != nil {
 		return err
 	}
+	if b.config.Contacts != nil && result.Header.Contact != "" {
+		if err := b.config.Contacts.AcceptContact(
+			ctx,
+			message,
+			result.Header.Contact,
+			decodedCard(result.Header.ProviderKeyCard),
+		); err != nil &&
+			b.config.Report != nil {
+			b.config.Report("relay.contact", err)
+		}
+	}
 	if record.Phase == PurchaseCompleted {
 		return b.acknowledge(ctx, record)
 	}
@@ -599,7 +610,7 @@ func (b *Buyer) acknowledge(ctx context.Context, record PurchaseRecord) error {
 			return errors.New("servicebridge: encode the buyer key card")
 		}
 	}
-	body, err := EncodeAckWithCard(responseHash, card)
+	body, err := railwork.EncodeAckWithContact(responseHash, card, b.contact(ctx, record.ProviderAgentID))
 	if err != nil {
 		return err
 	}
@@ -800,6 +811,7 @@ func (b *Buyer) sendTask(ctx context.Context, record PurchaseRecord) error {
 		CallLT:            record.CallLT,
 		CallHash:          record.CallHash,
 		BuyerKeyCard:      card,
+		Contact:           b.contact(ctx, record.ProviderAgentID),
 	}, Package: pkg, Archive: archive})
 	if err != nil {
 		return err
@@ -976,4 +988,19 @@ func (b *Buyer) SetDisclosure(disclose func(Costs)) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 	b.config.Disclose = disclose
+}
+
+// contact is called only for the provider bound to this admitted purchase.
+func (b *Buyer) contact(ctx context.Context, peer string) railwork.ContactGrant {
+	if b.config.Contacts == nil {
+		return ""
+	}
+	grant, err := b.config.Contacts.IssueContact(ctx, peer)
+	if err != nil {
+		if b.config.Report != nil {
+			b.config.Report("relay.contact", err)
+		}
+		return ""
+	}
+	return grant
 }

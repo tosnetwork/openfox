@@ -194,19 +194,15 @@ func TestTheDirectTransportRefusesWhatItCannotDeliverSafely(t *testing.T) {
 	if err := (RoutedTransport{}).Send(ctx, packet); !errors.Is(err, ErrNoPacketRoute) {
 		t.Fatalf("a packet without a route: %v", err)
 	}
-	// A recipient that is not a direct peer goes to the Messenger when one
-	// is configured, and nowhere else.
-	fallback := &recordingTransport{}
-	routed := RoutedTransport{
-		Direct:   DirectTransport{Peers: map[string]string{testSeller: sellerSocket}},
-		Fallback: fallback,
-	}
+	// A recipient that is not a direct peer has no route without the rail
+	// lane: it is refused, never dropped.
+	routed := RoutedTransport{Direct: DirectTransport{Peers: map[string]string{testSeller: sellerSocket}}}
 	other := directPacket(t, "agent_"+strings.Repeat("c3", 32), 100)
-	if err := routed.Send(ctx, other); err != nil || len(fallback.packets()) != 1 {
-		t.Fatalf("an unlisted recipient did not go to the fallback: %v", err)
+	if err := routed.Send(ctx, other); !errors.Is(err, ErrNoPacketRoute) {
+		t.Fatalf("an unlisted recipient: %v", err)
 	}
-	if err := routed.Send(ctx, packet); err != nil || len(fallback.packets()) != 1 {
-		t.Fatalf("a direct peer's packet went to the fallback: %v", err)
+	if err := routed.Send(ctx, packet); err != nil {
+		t.Fatalf("a direct peer's packet: %v", err)
 	}
 	awaitMessage(t, seller)
 
@@ -355,19 +351,13 @@ func TestTheNodeTransportFailsClosedWithoutARoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	routed := transport.(RoutedTransport)
-	if routed.Route(testSeller) != RouteDirect || routed.Route("agent_"+strings.Repeat("c3", 32)) != RouteNone {
-		t.Fatalf("routes without a Messenger: %s %s", routed.Route(testSeller), routed.Route("x"))
-	}
-	withMessenger, err := openPacketTransport(NodeConfig{
-		AgentID: testBuyer, MessengerSocket: "/run/openfox/messenger.sock",
-		DirectPeers: map[string]string{testSeller: socket},
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	routed = withMessenger.(RoutedTransport)
-	if routed.Route(testSeller) != RouteDirect || routed.Route("agent_"+strings.Repeat("c3", 32)) != RouteMessenger {
-		t.Fatal("routes with a Messenger")
+	if routed.Route(context.Background(), testSeller) != RouteDirect ||
+		routed.Route(context.Background(), "agent_"+strings.Repeat("c3", 32)) != RouteNone {
+		t.Fatalf(
+			"routes without a Messenger: %s %s",
+			routed.Route(context.Background(), testSeller),
+			routed.Route(context.Background(), "x"),
+		)
 	}
 }
 

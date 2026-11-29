@@ -25,6 +25,15 @@ jobs:
       - name: Verify mandatory Matrix build tags
         run: make check-build-tags
 
+      - name: Verify the Messenger V2 dependency boundary
+        run: |
+          dependencies="$(go list -deps -tags goolm,stdjson ./...)"
+          if printf '%s\n' "$dependencies" | grep -Fxq 'github.com/tosnetwork/ai/messenger/pkg/carrierapi'; then
+            echo 'The retired external carrier API is still reachable' >&2
+            exit 1
+          fi
+          printf '%s\n' "$dependencies" | grep -Fxq 'github.com/tosnetwork/ai/protocol/pkg/agentcarrier'
+
       - name: Golangci Lint
         uses: golangci/golangci-lint-action@v9
         with:
@@ -64,7 +73,7 @@ jobs:
       # Action Authority, the custody authorization and the rail packets.
       # Those tests fail, rather than skip, without it.
       TOS_HELPER_REPOSITORY: tosnetwork/tos
-      TOS_HELPER_COMMIT: c41331dd3103c0eac719d7e5f368079f0a40e64f
+      TOS_HELPER_COMMIT: 39528086c126af42bfbe14d125fbae541472a3da
     steps:
       # The two checkouts are siblings so `./...` never walks the helper's
       # source tree.

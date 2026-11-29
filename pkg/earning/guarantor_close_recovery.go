@@ -33,6 +33,11 @@ func (coordinator *GuarantorProviderCoordinator) resumeCoverageClosureFromTermin
 		return GuarantorCloseCoverageResult{}, fmt.Errorf("verify persisted terminal claim set: %w", err)
 	}
 	terminalDigest, _ := guarantor.TerminalClaimSetDigestV1(terminalSet)
+	if err := requireGuarantorReleaseDue(terminalSet.Body, now); err != nil {
+		return GuarantorCloseCoverageResult{
+			FilingCloseReceipt: *position.FilingCloseReceipt, TerminalClaimSet: terminalSet,
+		}, err
+	}
 	disposition, err := guarantor.ComputeExposureDispositionV1(input.Offer.ExposureAdmissionReceipt, terminalSet.Body)
 	if err != nil {
 		return GuarantorCloseCoverageResult{}, err
@@ -61,12 +66,30 @@ func (coordinator *GuarantorProviderCoordinator) resumeCoverageClosureFromTermin
 			if encodeErr != nil {
 				return GuarantorCloseCoverageResult{}, encodeErr
 			}
-			fields := map[string]commerce.SemanticValue{"owner_id": commerce.ID(coordinator.OwnerID),
-				"agent_id": commerce.ID(coordinator.AgentID), "reservation_id": commerce.Digest32(position.Record.ReservationID),
-				"target_revision": commerce.U64(portfolioRevision + 1), "terminal_evidence_set_digest": commerce.Digest32(terminalDigest)}
-			action, buildErr := commerce.BuildAuthorizedAction(coordinator.OwnerID, coordinator.AgentID, "portfolio.release",
-				fields, request, fence, coordinator.PolicyRevision, coordinator.MandateDigest, "", terminalDigest,
-				minUint64(guarantorClosureActionDeadline(position), fence.Body.ExpiresAtUnix))
+			fields := map[string]commerce.SemanticValue{
+				"owner_id": commerce.ID(coordinator.OwnerID),
+				"agent_id": commerce.ID(
+					coordinator.AgentID,
+				),
+				"reservation_id": commerce.Digest32(position.Record.ReservationID),
+				"target_revision": commerce.U64(
+					portfolioRevision + 1,
+				),
+				"terminal_evidence_set_digest": commerce.Digest32(terminalDigest),
+			}
+			action, buildErr := commerce.BuildAuthorizedAction(
+				coordinator.OwnerID,
+				coordinator.AgentID,
+				"portfolio.release",
+				fields,
+				request,
+				fence,
+				coordinator.PolicyRevision,
+				coordinator.MandateDigest,
+				"",
+				terminalDigest,
+				fence.Body.ExpiresAtUnix,
+			)
 			if buildErr == nil {
 				action, buildErr = coordinator.Authority.SignAction(action, fence)
 			}
@@ -159,13 +182,32 @@ func (coordinator *GuarantorProviderCoordinator) resumeCoverageClosureFromTermin
 		if encodeErr != nil {
 			return GuarantorCloseCoverageResult{}, encodeErr
 		}
-		fields := map[string]commerce.SemanticValue{"owner_id": commerce.ID(coordinator.OwnerID), "agent_id": commerce.ID(coordinator.AgentID),
-			"agreement_body_digest": commerce.Digest32(agreementDigest), "obligation_id": commerce.ID(position.Record.CoverageObligationID),
-			"expected_state_revision": commerce.U64(position.Record.CoverageRevision), "target_state": commerce.State(targetState),
-			"evidence_set_digest": commerce.Digest32(releaseDigest)}
-		action, buildErr := commerce.BuildAuthorizedAction(coordinator.OwnerID, coordinator.AgentID, "conditional.obligation.transition",
-			fields, request, fence, coordinator.PolicyRevision, coordinator.MandateDigest, "", releaseDigest,
-			minUint64(guarantorClosureActionDeadline(position), fence.Body.ExpiresAtUnix))
+		fields := map[string]commerce.SemanticValue{
+			"owner_id": commerce.ID(coordinator.OwnerID),
+			"agent_id": commerce.ID(coordinator.AgentID),
+			"agreement_body_digest": commerce.Digest32(
+				agreementDigest,
+			),
+			"obligation_id": commerce.ID(position.Record.CoverageObligationID),
+			"expected_state_revision": commerce.U64(
+				position.Record.CoverageRevision,
+			),
+			"target_state":        commerce.State(targetState),
+			"evidence_set_digest": commerce.Digest32(releaseDigest),
+		}
+		action, buildErr := commerce.BuildAuthorizedAction(
+			coordinator.OwnerID,
+			coordinator.AgentID,
+			"conditional.obligation.transition",
+			fields,
+			request,
+			fence,
+			coordinator.PolicyRevision,
+			coordinator.MandateDigest,
+			"",
+			releaseDigest,
+			fence.Body.ExpiresAtUnix,
+		)
 		if buildErr == nil {
 			action, buildErr = coordinator.Authority.SignAction(action, fence)
 		}
@@ -243,10 +285,9 @@ func (coordinator *GuarantorProviderCoordinator) reauthorizeExposureReleasePlanI
 	if fence.Body.WriterGeneration < plan.Action.WriterGeneration {
 		return nil, errors.New("stale writer cannot recover a Guarantor exposure release")
 	}
-	deadline := guarantorClosureActionDeadline(position)
 	action, err := commerce.BuildAuthorizedAction(coordinator.OwnerID, coordinator.AgentID, "portfolio.release",
 		plan.Fields, plan.CanonicalRequest, fence, coordinator.PolicyRevision, coordinator.MandateDigest,
-		plan.Action.ApprovalDigest, plan.Action.ExpectedPriorState, minUint64(deadline, fence.Body.ExpiresAtUnix))
+		plan.Action.ApprovalDigest, plan.Action.ExpectedPriorState, fence.Body.ExpiresAtUnix)
 	if err == nil {
 		action, err = coordinator.Authority.SignAction(action, fence)
 	}
@@ -271,10 +312,19 @@ func (coordinator *GuarantorProviderCoordinator) reauthorizeCoverageResolutionPl
 	if fence.Body.WriterGeneration < plan.Action.WriterGeneration {
 		return nil, errors.New("stale writer cannot recover a Guarantor coverage resolution")
 	}
-	deadline := guarantorClosureActionDeadline(position)
-	action, err := commerce.BuildAuthorizedAction(coordinator.OwnerID, coordinator.AgentID, "conditional.obligation.transition",
-		plan.Fields, plan.CanonicalRequest, fence, coordinator.PolicyRevision, coordinator.MandateDigest,
-		plan.Action.ApprovalDigest, plan.Action.ExpectedPriorState, minUint64(deadline, fence.Body.ExpiresAtUnix))
+	action, err := commerce.BuildAuthorizedAction(
+		coordinator.OwnerID,
+		coordinator.AgentID,
+		"conditional.obligation.transition",
+		plan.Fields,
+		plan.CanonicalRequest,
+		fence,
+		coordinator.PolicyRevision,
+		coordinator.MandateDigest,
+		plan.Action.ApprovalDigest,
+		plan.Action.ExpectedPriorState,
+		fence.Body.ExpiresAtUnix,
+	)
 	if err == nil {
 		action, err = coordinator.Authority.SignAction(action, fence)
 	}
@@ -288,6 +338,16 @@ func (coordinator *GuarantorProviderCoordinator) reauthorizeCoverageResolutionPl
 	next.Action, next.WriterFence, next.CreatedAtUnix = action, fence, uint64(now.Unix())
 	next, err = coordinator.Journal.ReauthorizeCoverageResolutionPlan(agreementDigest, next)
 	return &next, err
+}
+
+// requireGuarantorReleaseDue keeps collateral reserved until its signed guard.
+// The terminal set may be committed earlier; later release and resolution are
+// fresh fenced bookkeeping, not new claim admission under the old deadline.
+func requireGuarantorReleaseDue(terminal guarantor.TerminalClaimSetBodyV1, now time.Time) error {
+	if uint64(now.Unix()) < terminal.ReleaseNotBeforeUnix {
+		return errors.New("Guarantor exposure release is not due")
+	}
+	return nil
 }
 
 func guarantorClosureActionDeadline(position GuarantorCoveragePosition) uint64 {

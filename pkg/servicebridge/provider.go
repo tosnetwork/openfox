@@ -143,7 +143,9 @@ type ProviderConfig struct {
 	Cards *PeerCards
 	// RelayKeys, when the node has a relay carrier, supplies the provider's
 	// own key card for each result delivery.
-	RelayKeys *RelayKeys
+	RelayKeys ownCards
+	Contacts  contactIssuer
+	Report    func(string, error)
 	History   railgate.Reader
 	Directory string
 	// StateDir holds the owner's admission pause marker. Empty means the
@@ -485,7 +487,11 @@ func (p *Provider) HandleResultRequest(ctx context.Context, message Message) err
 // finalized state and keeps it. The card must be of the Agent that signed
 // the task packets, which claimFor already required to be the buyer.
 func (p *Provider) learnBuyerCard(ctx context.Context, message Message, task Task) error {
-	return p.learnCard(ctx, message.SenderAgentID, task.Header.BuyerKeyCard)
+	err := p.learnCard(ctx, message.SenderAgentID, task.Header.BuyerKeyCard)
+	if err == nil {
+		p.acceptContact(ctx, message, task.Header.Contact, decodedCard(task.Header.BuyerKeyCard))
+	}
+	return err
 }
 
 // learnCard verifies a buyer's key card, standard base64 of its packet
@@ -577,6 +583,7 @@ func (p *Provider) HandleAck(ctx context.Context, message Message) error {
 				}
 				record.Detail, changed = "the buyer's encryption key card was not taken: "+cardErr.Error(), true
 			}
+			p.acceptContact(ctx, message, ack.Contact, decodedCard(ack.BuyerKeyCard))
 			if record.State == ProviderDelivering {
 				record.State, changed = ProviderAcked, true
 			}
@@ -783,7 +790,18 @@ func (p *Provider) deliver(ctx context.Context, record ProviderRecord) error {
 		}
 		card = key.CardJSON
 	}
-	body, err := EncodeResultWithCard(responseHash, receipt, artifact, card)
+	var contact railwork.ContactGrant
+	if p.config.Contacts != nil {
+		grant, grantErr := p.config.Contacts.IssueContact(ctx, record.BuyerAgentID)
+		if grantErr != nil {
+			if p.config.Report != nil {
+				p.config.Report("relay.contact", grantErr)
+			}
+		} else {
+			contact = grant
+		}
+	}
+	body, err := EncodeResultWithContact(responseHash, receipt, artifact, card, contact)
 	if err != nil {
 		return err
 	}
@@ -858,4 +876,22 @@ func (p *Provider) recheck(ctx context.Context, record ProviderRecord) error {
 		return errors.New("servicebridge: the request has no execution slot")
 	}
 	return checker.Recheck(ctx, slot, claim, expected)
+}
+
+// acceptContact only follows the business admission that also permits the card.
+func (p *Provider) acceptContact(ctx context.Context, message Message, grant railwork.ContactGrant, card []byte) {
+	if p.config.Contacts == nil || grant == "" {
+		return
+	}
+	if err := p.config.Contacts.AcceptContact(ctx, message, grant, card); err != nil && p.config.Report != nil {
+		p.config.Report("relay.contact", err)
+	}
+}
+
+func decodedCard(encoded string) []byte {
+	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		return nil
+	}
+	return raw
 }

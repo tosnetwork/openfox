@@ -5,12 +5,24 @@ runtime socket. It is deliberately separate from `tos_messenger_lab`: the lab
 carrier is plaintext acceptance tooling, while this adapter only sees an event
 after the daemon has authenticated, decrypted, admitted, and durably staged it.
 
+Run the separately managed daemon with `transport: agent-packet-relay` and
+`relay_carriage.carrier: builtin`. The channel requires an absolute, clean
+`daemon_config_file` naming a regular 0600 operator profile whose
+`socket_path` matches its runtime socket. The channel checks that the profile
+selects the builtin carrier and probes the socket before polling. The probe
+checks that the daemon responds. Start the daemon with that same profile so
+the running instance uses the builtin carrier.
+Provision the daemon with its own owner CLI or Messenger MCP tools. There is
+no OpenFox chat carrier, chat owner command or rail-through-chat fallback.
+Re-provision fresh state rather than migrating an older carrier.
+
 ```json
 {
   "channels": {
     "tos_messenger": {
       "enabled": true,
-      "socket_path": "/run/user/1000/tos-messengerd/runtime.sock",
+      "socket_path": "/run/tos-messengerd/runtime.sock",
+      "daemon_config_file": "/etc/tos-messengerd/config.json",
       "poll_interval_ms": 250,
       "lease_seconds": 30,
       "enable_attachments": true,
@@ -58,7 +70,7 @@ leaves the durable lease retryable.
 The same option also enables outbound `SendMedia`. OpenFox resolves only a
 registered `media://` reference, opens the exact regular file without following
 a symlink, hashes at most 512 MiB, and sends filename, canonical media type,
-size, digest and sequential 1 MiB plaintext chunks over local API v5. The
+size, digest and sequential 1 MiB plaintext chunks over the current local API. The
 daemon immediately AEAD-encrypts each chunk and persists only ciphertext. It
 owns fresh encryption/upload/fetch keys, the fixed operator storage origin and
 key, retention, external Endpoint signatures, locator, sender/network/clock,

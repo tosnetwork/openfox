@@ -3,6 +3,7 @@ package servicebridge
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/tosnetwork/ai/execution/pkg/railgate"
 	nativev1 "github.com/tosnetwork/ai/protocol/gen/tos/service/v1"
+	"github.com/tosnetwork/ai/protocol/pkg/agentcarrier"
+	"github.com/tosnetwork/ai/protocol/pkg/agenttransport"
 	"github.com/tosnetwork/ai/protocol/pkg/buyersdk"
 	"github.com/tosnetwork/ai/protocol/pkg/mldsa44"
 	"github.com/tosnetwork/ai/protocol/pkg/nativeclient"
@@ -44,20 +47,20 @@ type NodeConfig struct {
 	TOSCTL           TOSCTLConfig `json:"tosctl"`
 	WalletName       string       `json:"wallet_name"`
 	WalletAddress    string       `json:"wallet_address"`
-	// MessengerSocket is the socket of the fallback packet transport, which
-	// the embedding program registers. It may be empty only when
-	// DirectPeers or RelayURLs is not: then every packet needs one of those
-	// routes.
-	MessengerSocket string `json:"messenger_socket,omitempty"`
 	// DirectPeers maps a recipient Agent id to the receiver Unix socket of
 	// its node on this host. A packet to a listed Agent is posted to that
-	// socket instead of going through the fallback transport.
+	// socket instead of going through the relay lane.
 	DirectPeers map[string]string `json:"direct_peers,omitempty"`
 	// RelayURLs are the Agent Packet Relay base URLs this node publishes in
-	// its encryption key card and polls. With them a packet to a peer whose
-	// verified card is known is sealed to that card and deposited at the
-	// peer's relays.
+	// its encryption key card and polls. Peer relays are resolved
+	// from finalized, verified V2 hints, never from a card-list fallback.
 	RelayURLs []string `json:"relay_urls,omitempty"`
+	// RelayDirectories names the V2 hint directories; empty uses RelayURLs.
+	RelayDirectories []string `json:"relay_directories,omitempty"`
+	// Transport material is owner-private and names the finalized delegation.
+	TransportDelegationFile string `json:"transport_delegation_file,omitempty"`
+	TransportSeedFile       string `json:"transport_seed_file,omitempty"`
+
 	// RelayCAFile is the owner-only copy, in state_dir/relay, of the
 	// certificate authorities `init --relay-ca-file` pinned, and
 	// RelayCASHA256 its digest. With them this node's own https relays are
@@ -69,9 +72,6 @@ type NodeConfig struct {
 	Provider       *ProviderNode   `json:"provider,omitempty"`
 	Buyer          *BuyerNode      `json:"buyer,omitempty"`
 	MaxAssemblies  *AssemblyBounds `json:"max_assemblies,omitempty"`
-	// Chat configures the second relay lane, with its own key, card and
-	// journal. The registered lane decodes and validates it.
-	Chat *LaneSection `json:"chat,omitempty"`
 }
 
 // NetworkConfig is the network domain.
@@ -212,11 +212,10 @@ type NodeOptions struct {
 	Artifacts       ArtifactSource
 	ExecutorService ExecutorService
 	// RelayDial replaces the relay HTTP client, for tests.
-	RelayDial relayDialer
-	// Lane is handed to the registered relay lane when it opens, for tests.
-	Lane   any
-	Report func(stage string, err error)
-	Now    func() time.Time
+	RelayDial         relayDialer
+	TransportVerifier *agenttransport.Verifier
+	Report            func(stage string, err error)
+	Now               func() time.Time
 }
 
 // Node is one assembled rail node.
@@ -233,7 +232,7 @@ type Node struct {
 	Service   *Service
 	Manifests *MemoryManifests
 	// Relay is the Agent Packet Relay carrier, nil without relay_urls.
-	Relay *RelayCarrier
+	Relay *RailCarrier
 	// Cards holds the verified key cards of peers, nil without relay_urls.
 	Cards   *PeerCards
 	closers []io.Closer
@@ -306,9 +305,16 @@ func effectiveQuorum(config NodeConfig) int {
 
 // newChainAdapter validates the endpoint set and quorum without contacting
 // any endpoint.
-func newChainAdapter(config NodeConfig) (*toschain.Adapter, error) {
+func newChainAdapter(config NodeConfig, clocks ...func() time.Time) (*toschain.Adapter, error) {
+	if len(clocks) > 1 {
+		return nil, errors.New("servicebridge: only one chain clock may be supplied")
+	}
+	var clock func() time.Time
+	if len(clocks) == 1 {
+		clock = clocks[0]
+	}
 	return toschain.New(toschain.Config{
-		Network: config.Network.NetworkID, Endpoints: config.RPCEndpoints, Quorum: effectiveQuorum(config),
+		Network: config.Network.NetworkID, Endpoints: config.RPCEndpoints, Quorum: effectiveQuorum(config), Now: clock,
 	})
 }
 
@@ -318,8 +324,9 @@ func openServiceActorReader(
 	config NodeConfig,
 	network *nativev1.NetworkDomain,
 	checkpointDir string,
+	clocks ...func() time.Time,
 ) (*toschain.ServiceActorReader, error) {
-	chain, err := newChainAdapter(config)
+	chain, err := newChainAdapter(config, clocks...)
 	if err != nil {
 		return nil, err
 	}
@@ -355,14 +362,8 @@ func openServiceActorReader(
 
 // OpenNode validates the configuration and assembles the node.
 func OpenNode(ctx context.Context, config NodeConfig, options NodeOptions) (*Node, error) {
-	if config.Provider == nil && config.Buyer == nil && config.Chat == nil {
-		return nil, errors.New("servicebridge: the node needs a provider, a buyer or a chat section")
-	}
-	if err := validateLaneSection(config); err != nil {
-		return nil, err
-	}
-	if err := checkFallbackSocket(config.MessengerSocket); err != nil {
-		return nil, err
+	if config.Provider == nil && config.Buyer == nil {
+		return nil, errors.New("servicebridge: the node needs a provider or a buyer section")
 	}
 	if err := config.Provider.checkGatewayCardConfig(config.RelayURLs); err != nil {
 		return nil, err
@@ -405,15 +406,11 @@ func OpenNode(ctx context.Context, config NodeConfig, options NodeOptions) (*Nod
 	agents := FinalizedAgents{Sessions: ChainSessions{Reader: node.Reader}}
 	node.Receiver = &Receiver{LocalAgentID: config.AgentID, Resolver: agents, Verifier: node.Helper, Now: options.Now}
 	if len(config.RelayURLs) > 0 {
-		if err = node.openRelay(signer, agents, options); err != nil {
+		if err = node.openRelay(ctx, signer, agents, options); err != nil {
 			return fail(err)
 		}
 	}
-	var relay *RelayTransport
-	if node.Relay != nil {
-		relay = node.Relay.Transport
-	}
-	transport, err := openPacketTransport(config, relay)
+	transport, err := openPacketTransport(config, node.Relay)
 	if err != nil {
 		return fail(err)
 	}
@@ -448,7 +445,7 @@ func OpenNode(ctx context.Context, config NodeConfig, options NodeOptions) (*Nod
 	}
 	node.Receiver.Inbox = node.Inbox
 	if config.Provider != nil || config.Buyer != nil {
-		// A chat-only node has no rail role and runs no service loop.
+		// The rail node runs its configured provider and buyer duties.
 		node.Service, err = NewService(node.Inbox, node.Provider, node.Buyer, options.Report)
 		if err != nil {
 			return fail(err)
@@ -498,9 +495,9 @@ func (n *Node) republishGatewayCard(key OwnRelayKey) error {
 	return publishGatewayCard(n.Config.Provider.GatewayCardFile, n.Config.AgentID, key.CardJSON, now())
 }
 
-// openRelay opens the relay carrier and the peer card directory. The
+// openRelay opens the V2 rail lane and the peer card directory. The
 // receiver it feeds is completed once the inbox is open.
-func (n *Node) openRelay(signer *PacketSigner, agents FinalizedAgents, options NodeOptions) error {
+func (n *Node) openRelay(ctx context.Context, signer *PacketSigner, agents FinalizedAgents, options NodeOptions) error {
 	root := filepath.Join(n.Config.StateDir, relayStateDir)
 	if err := ensurePrivateDirectory(root); err != nil {
 		return err
@@ -519,29 +516,93 @@ func (n *Node) openRelay(signer *PacketSigner, agents FinalizedAgents, options N
 	if dial == nil {
 		// A pinned CA file that cannot be read stops the node rather than
 		// falling back to the system trust store.
-		if dial, err = relayDialerFor(n.Config); err != nil {
+		if dial, err = relayDialerFor(n.Config, options.Now); err != nil {
 			return err
 		}
 	}
-	var lane RelayLaneOpener
-	if n.Config.Chat != nil {
-		handler := registeredRelayLane()
-		if handler == nil {
-			return ErrNoRelayLane
-		}
-		if lane, err = handler.Opener(n.Config, signer, options.Lane); err != nil {
+	verifier := options.TransportVerifier
+	if verifier == nil {
+		if verifier, err = openTransportVerifier(n.Config, n.Network, options.Now); err != nil {
 			return err
 		}
 	}
-	carrier, err := OpenRelayCarrier(RelayCarrierConfig{
-		StateDir: n.Config.StateDir, AgentID: n.Config.AgentID, Relays: n.Config.RelayURLs, Signer: signer,
-		Cards: cards, Receiver: n.Receiver, Dial: dial, Now: options.Now, Report: report, Lane: lane,
+	delegation, err := readTransportFile(n.Config.TransportDelegationFile, agenttransport.DelegationSize)
+	if err != nil {
+		return fmt.Errorf("servicebridge: transport_delegation_file: %w", err)
+	}
+	seed, err := readTransportFile(n.Config.TransportSeedFile, ed25519.SeedSize)
+	if err != nil {
+		return fmt.Errorf("servicebridge: transport_seed_file: %w", err)
+	}
+	defer clear(seed)
+	carrier, err := OpenRailCarrier(ctx, RailCarrierConfig{
+		StateDir: n.Config.StateDir, AgentID: n.Config.AgentID, Relays: n.Config.RelayURLs,
+		Directories: railDirectories(n.Config), Delegation: delegation, TransportKey: ed25519.NewKeyFromSeed(seed),
+		Verifier: verifier, Signer: signer, Cards: cards, Receiver: n.Receiver,
+		Relay:        func(url string) (agentcarrier.Relay, error) { return dial(url) },
+		Directory:    func(url string) (agentcarrier.Directory, error) { return dial(url) },
+		CardVerifier: n.Helper, CardResolver: agents, Now: options.Now, Report: report,
 	})
 	if err != nil {
 		return err
 	}
+	n.closers = append(n.closers, carrier)
 	n.Relay, n.Cards = carrier, cards
 	return nil
+}
+
+// openOfflineRail opens the rail lane's own cards while no node serves, for
+// `offer`. It never polls, sends or publishes.
+func openOfflineRail(
+	ctx context.Context,
+	config NodeConfig,
+	signer *PacketSigner,
+	now func() time.Time,
+) (*RailCarrier, error) {
+	network := &nativev1.NetworkDomain{
+		NetworkId:       config.Network.NetworkID,
+		GenesisRootHash: config.Network.GenesisRootHash, GenesisFileHash: config.Network.GenesisFileHash,
+	}
+	cardVerifier, ok := signer.Signer.(mldsa44.Verifier)
+	if !ok {
+		return nil, errors.New("servicebridge: the packet signer cannot verify key cards")
+	}
+	reader, err := openServiceActorReader(config, network, config.StateDir, now)
+	if err != nil {
+		return nil, err
+	}
+	verifier, err := openTransportVerifier(config, network, now)
+	if err != nil {
+		return nil, err
+	}
+	delegation, err := readTransportFile(config.TransportDelegationFile, agenttransport.DelegationSize)
+	if err != nil {
+		return nil, fmt.Errorf("servicebridge: transport_delegation_file: %w", err)
+	}
+	seed, err := readTransportFile(config.TransportSeedFile, ed25519.SeedSize)
+	if err != nil {
+		return nil, fmt.Errorf("servicebridge: transport_seed_file: %w", err)
+	}
+	defer clear(seed)
+	return openRailLane(ctx, RailCarrierConfig{
+		StateDir: config.StateDir, AgentID: config.AgentID, Relays: config.RelayURLs,
+		Directories: railDirectories(config), Delegation: delegation, TransportKey: ed25519.NewKeyFromSeed(seed),
+		Verifier: verifier, Signer: signer, Receiver: &Receiver{},
+		Relay: func(string) (agentcarrier.Relay, error) {
+			return nil, errors.New("servicebridge: the offline rail lane reaches no relay")
+		},
+		CardVerifier: cardVerifier, CardResolver: FinalizedAgents{Sessions: ChainSessions{Reader: reader}},
+		Now: now,
+	})
+}
+
+// railDirectories are the configured hint directories, or the node's own
+// relays when none are configured.
+func railDirectories(config NodeConfig) []string {
+	if len(config.RelayDirectories) > 0 {
+		return append([]string(nil), config.RelayDirectories...)
+	}
+	return append([]string(nil), config.RelayURLs...)
 }
 
 // republishOffer rewrites the provider's offer file with a new own card.
@@ -674,6 +735,8 @@ func (n *Node) openProvider(ctx context.Context, options NodeOptions, lifecycle 
 		AttestorController: config.AttestorController,
 		Courier:            n.Courier,
 		Cards:              n.Cards,
+		Contacts:           n.contacts(),
+		Report:             options.Report,
 		RelayKeys:          n.relayKeys(),
 		History:            railReader{reader: n.Reader},
 		Directory:          filepath.Join(n.Config.StateDir, "provider"),
@@ -754,6 +817,8 @@ func (n *Node) openBuyer(options NodeOptions, lifecycle LifecycleSender, vaultUR
 		Quotes:    quotes,
 		Policy:    policy,
 		Courier:   n.Courier,
+		Contacts:  n.contacts(),
+		Report:    options.Report,
 		RelayKeys: n.relayKeys(),
 		Cards:     n.Cards,
 		Lifecycle: lifecycle,
@@ -880,11 +945,11 @@ func (n *Node) UseOffer(offer Offer, now func() time.Time) error {
 	return nil
 }
 
-func (n *Node) relayKeys() *RelayKeys {
+func (n *Node) relayKeys() ownCards {
 	if n.Relay == nil {
 		return nil
 	}
-	return n.Relay.Keys
+	return n.Relay
 }
 
 // EncodeNodeConfig renders a configuration for an owner to edit.
@@ -935,4 +1000,11 @@ func ownRelaysOnLoopback(relays []string) bool {
 		}
 	}
 	return false
+}
+
+func (n *Node) contacts() contactIssuer {
+	if n.Relay == nil {
+		return nil
+	}
+	return n.Relay
 }

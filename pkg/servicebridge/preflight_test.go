@@ -182,7 +182,7 @@ func newPreflightFixture(t *testing.T) *pfFixture {
 			VaultURLEnv: pfVaultEnvName,
 		},
 		WalletName: "provider", WalletAddress: testWallet,
-		MessengerSocket: filepath.Join(root, "m.sock"), ReceiverSocket: filepath.Join(root, "r.sock"),
+		DirectPeers: map[string]string{relayThird: listeningSocket(t)}, ReceiverSocket: filepath.Join(root, "r.sock"),
 		Provider: &ProviderNode{
 			CapabilityID: pfCapability, Version: "1.0.0", ManifestFile: manifestFile,
 			AttestorController: "service-attestor", RespondBudgetSecond: 120, ExecutorBinary: executor,
@@ -505,8 +505,8 @@ func TestPreflightWritesNothingIntoTheStateDirectory(t *testing.T) {
 func TestPreflightReportsWhichTransportEachPeerUses(t *testing.T) {
 	f := newPreflightFixture(t)
 	_, checks := f.run(t)
-	if check := checks["transport.peers"]; check.Status != CheckPass || !strings.Contains(check.Message, "Messenger") {
-		t.Fatalf("a Messenger-only node: %+v", check)
+	if check := checks["transport.peers"]; check.Status != CheckPass || !strings.Contains(check.Message, "no route") {
+		t.Fatalf("a node with one serving direct peer: %+v", check)
 	}
 	// A serving direct peer, and one whose node is not running.
 	socketDir, err := os.MkdirTemp("", "pfd")
@@ -526,14 +526,12 @@ func TestPreflightReportsWhichTransportEachPeerUses(t *testing.T) {
 	check := checks["transport.peers"]
 	if check.Status != CheckWarn || !report.OK || !strings.Contains(check.Message, testBuyer+": direct") ||
 		!strings.Contains(check.Message, absent+": direct") || !strings.Contains(check.Message, "not present") ||
-		!strings.Contains(check.Message, "every other recipient goes through the Messenger") ||
+		!strings.Contains(check.Message, "any other recipient has no route") ||
 		!strings.Contains(check.Message, "no confidentiality") {
 		t.Fatalf("mixed transports: %+v", check)
 	}
-	// Direct peers only: the Messenger is optional, and the report says an
-	// unlisted recipient has no route.
+	// Direct peers only: the report says an unlisted recipient has no route.
 	f.config.DirectPeers = map[string]string{testBuyer: serving}
-	f.config.MessengerSocket = ""
 	report, checks = f.run(t)
 	check = checks["transport.peers"]
 	if !report.OK || check.Status != CheckPass || !strings.Contains(check.Message, "no route") ||
@@ -630,4 +628,22 @@ func TestARefusedPeerSocketFailsTransportPeersInEitherOrder(t *testing.T) {
 	if report, checks := f.run(t); !report.OK || checks["transport.peers"].Status != CheckWarn {
 		t.Fatalf("an absent socket alone: %+v", checks["transport.peers"])
 	}
+}
+
+// listeningSocket is the receiver socket of a serving direct peer of this
+// user, in a short owner-only directory.
+func listeningSocket(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "pfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "peer.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	return path
 }

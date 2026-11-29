@@ -17,7 +17,7 @@ import (
 // the card publishing hook.
 func currentGatewayCard(t *testing.T, node *relayTestNode) OwnRelayKey {
 	t.Helper()
-	key, err := node.carrier.Keys.Current(context.Background(), offerCardCover(uint64(node.clock.Now().Unix())))
+	key, err := node.carrier.Current(context.Background(), offerCardCover(uint64(node.clock.Now().Unix())))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,18 +48,20 @@ func requireGatewayReadable(t *testing.T, path string, want []byte) {
 	}
 }
 
-func gatewayCardNode(agent, path string, carrier *RelayCarrier) *Node {
+func gatewayCardNode(agent, path string, carrier *RailCarrier) *Node {
 	return &Node{
-		Config: NodeConfig{AgentID: agent, RelayURLs: []string{"https://relay.example"},
-			Provider: &ProviderNode{GatewayCardFile: path}},
+		Config: NodeConfig{
+			AgentID: agent, RelayURLs: []string{"https://relay.example"},
+			Provider: &ProviderNode{GatewayCardFile: path},
+		},
 		Relay: carrier,
 	}
 }
 
 func TestTheGatewayCardFileHoldsTheExactSignedCardOwnerOnly(t *testing.T) {
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	provider := newRelayTestNode(t, clock, testSeller, relayAgents(), relay)
+	net := newRailNet(t, 2)
+	clock := net.clock
+	provider := newRelayTestNode(t, net, testSeller)
 	key := currentGatewayCard(t, provider)
 	// The directory does not exist yet: it is created owner-only.
 	path := filepath.Join(t.TempDir(), "gateway", "provider-card.json")
@@ -105,9 +107,9 @@ func TestTheGatewayCardFileHoldsTheExactSignedCardOwnerOnly(t *testing.T) {
 // the gateway card file when it issues a successor. Removing the gateway
 // call from the node's card publishing hook makes this test fail.
 func TestTheGatewayCardFileIsReplacedWhenTheCardRotates(t *testing.T) {
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	provider := newRelayTestNode(t, clock, testSeller, relayAgents(), relay)
+	net := newRailNet(t, 2)
+	clock := net.clock
+	provider := newRelayTestNode(t, net, testSeller)
 	path := filepath.Join(t.TempDir(), "provider-card.json")
 	node := gatewayCardNode(testSeller, path, provider.carrier)
 	node.registerCardPublishing()
@@ -117,7 +119,7 @@ func TestTheGatewayCardFileIsReplacedWhenTheCardRotates(t *testing.T) {
 	first := currentGatewayCard(t, provider)
 	requireGatewayReadable(t, path, first.CardJSON)
 	// Past the reuse floor of the long card a successor is issued.
-	clock.Advance(relayLongCoverFloor + time.Hour)
+	clock.Advance(railLongCoverFloor + time.Hour)
 	if err := provider.carrier.Maintain(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -132,9 +134,8 @@ func TestTheGatewayCardFileIsReplacedWhenTheCardRotates(t *testing.T) {
 }
 
 func TestTheOfferAndGatewayCardFilesAreRepublishedIndependently(t *testing.T) {
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	provider := newRelayTestNode(t, clock, testSeller, relayAgents(), relay)
+	net := newRailNet(t, 2)
+	provider := newRelayTestNode(t, net, testSeller)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "provider-card.json")
 	node := gatewayCardNode(testSeller, path, provider.carrier)
@@ -150,9 +151,9 @@ func TestTheOfferAndGatewayCardFilesAreRepublishedIndependently(t *testing.T) {
 }
 
 func TestAStaleOrForeignCardIsNeverWrittenToTheGatewayCardFile(t *testing.T) {
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	provider := newRelayTestNode(t, clock, testSeller, relayAgents(), relay)
+	net := newRailNet(t, 2)
+	clock := net.clock
+	provider := newRelayTestNode(t, net, testSeller)
 	key := currentGatewayCard(t, provider)
 	card, err := decodeOwnCard(testSeller, key.CardJSON)
 	if err != nil {
@@ -160,21 +161,25 @@ func TestAStaleOrForeignCardIsNeverWrittenToTheGatewayCardFile(t *testing.T) {
 	}
 	expiry := time.Unix(int64(card.NotAfterUnix), 0)
 	start := time.Unix(int64(card.NotBeforeUnix), 0)
-	other := newRelayTestNode(t, clock, testBuyer, relayAgents(), relay)
+	other := newRelayTestNode(t, net, testBuyer)
 	cases := map[string]struct {
 		agent string
 		card  []byte
 		now   time.Time
 	}{
-		"expired":             {testSeller, key.CardJSON, expiry},
-		"long expired":        {testSeller, key.CardJSON, expiry.Add(24 * time.Hour)},
-		"not yet valid":       {testSeller, key.CardJSON, start.Add(-time.Second)},
-		"another Agent's":     {testSeller, other.card(), clock.Now()},
-		"empty":               {testSeller, []byte{}, clock.Now()},
-		"oversized":           {testSeller, bytes.Repeat([]byte(" "), maxCardJSON+1), clock.Now()},
-		"not a packet":        {testSeller, []byte(`{"schema":"x"}`), clock.Now()},
-		"with trailing bytes": {testSeller, append(append([]byte(nil), key.CardJSON...), []byte("garbage")...), clock.Now()},
-		"clock not set":       {testSeller, key.CardJSON, time.Unix(0, 0)},
+		"expired":         {testSeller, key.CardJSON, expiry},
+		"long expired":    {testSeller, key.CardJSON, expiry.Add(24 * time.Hour)},
+		"not yet valid":   {testSeller, key.CardJSON, start.Add(-time.Second)},
+		"another Agent's": {testSeller, other.card(), clock.Now()},
+		"empty":           {testSeller, []byte{}, clock.Now()},
+		"oversized":       {testSeller, bytes.Repeat([]byte(" "), maxCardJSON+1), clock.Now()},
+		"not a packet":    {testSeller, []byte(`{"schema":"x"}`), clock.Now()},
+		"with trailing bytes": {
+			testSeller,
+			append(append([]byte(nil), key.CardJSON...), []byte("garbage")...),
+			clock.Now(),
+		},
+		"clock not set": {testSeller, key.CardJSON, time.Unix(0, 0)},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -280,11 +285,9 @@ func TestACrashBetweenWriteAndRenameLeavesThePreviousCard(t *testing.T) {
 	if os.Getenv(gatewayCrashPathEnv) != "" {
 		t.Skip("the child does not recurse")
 	}
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	// Two key stores of one Agent give two cards valid now.
-	previous := currentGatewayCard(t, newRelayTestNode(t, clock, testSeller, relayAgents(), relay))
-	next := currentGatewayCard(t, newRelayTestNode(t, clock, testSeller, relayAgents(), relay))
+	// Two lanes of one Agent (on separate relays) give two cards valid now.
+	previous := currentGatewayCard(t, newRelayTestNode(t, newRailNet(t, 2), testSeller))
+	next := currentGatewayCard(t, newRelayTestNode(t, newRailNet(t, 2), testSeller))
 	if bytes.Equal(previous.CardJSON, next.CardJSON) {
 		t.Fatal("the two cards are the same")
 	}

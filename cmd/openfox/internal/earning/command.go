@@ -46,7 +46,6 @@ func NewCommand() *cobra.Command {
 		relayCommand(),
 		guarantorCommand(),
 		serviceCommand(),
-		chatCommand(),
 		modeCommand("pause", openfoxearning.OperationalPaused),
 		modeCommand(
 			"drain",
@@ -58,8 +57,17 @@ func NewCommand() *cobra.Command {
 }
 
 func intentCommand() *cobra.Command {
-	command := &cobra.Command{Use: "intent", Short: "Publish, revise, inspect, or withdraw owner-authorized Intents", Args: cobra.NoArgs}
-	command.AddCommand(intentPublishCommand(false), intentPublishCommand(true), intentWithdrawCommand(), intentListCommand())
+	command := &cobra.Command{
+		Use:   "intent",
+		Short: "Publish, revise, inspect, or withdraw owner-authorized Intents",
+		Args:  cobra.NoArgs,
+	}
+	command.AddCommand(
+		intentPublishCommand(false),
+		intentPublishCommand(true),
+		intentWithdrawCommand(),
+		intentListCommand(),
+	)
 	return command
 }
 
@@ -69,7 +77,8 @@ func intentPublishCommand(revise bool) *cobra.Command {
 	if revise {
 		name = "revise"
 	}
-	command := &cobra.Command{Use: name, Short: name + " one bounded signed Intent across configured Carriers", Args: cobra.NoArgs,
+	command := &cobra.Command{
+		Use: name, Short: name + " one bounded signed Intent across configured Carriers", Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			runtime, err := openPublicationRuntime(command.Context())
 			if err != nil {
@@ -90,7 +99,8 @@ func intentPublishCommand(revise bool) *cobra.Command {
 				return err
 			}
 			return json.NewEncoder(command.OutOrStdout()).Encode(record)
-		}}
+		},
+	}
 	command.Flags().StringVar(&path, "file", "", "JSON PublicationDraft file")
 	_ = command.MarkFlagRequired("file")
 	return command
@@ -98,7 +108,8 @@ func intentPublishCommand(revise bool) *cobra.Command {
 
 func intentWithdrawCommand() *cobra.Command {
 	var objectID, reason string
-	command := &cobra.Command{Use: "withdraw", Short: "Publish an issuer-signed withdrawal to every prior Carrier", Args: cobra.NoArgs,
+	command := &cobra.Command{
+		Use: "withdraw", Short: "Publish an issuer-signed withdrawal to every prior Carrier", Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			runtime, err := openPublicationRuntime(command.Context())
 			if err != nil {
@@ -110,7 +121,8 @@ func intentWithdrawCommand() *cobra.Command {
 				return err
 			}
 			return json.NewEncoder(command.OutOrStdout()).Encode(record)
-		}}
+		},
+	}
 	command.Flags().StringVar(&objectID, "object-id", "", "stable Intent object ID")
 	command.Flags().StringVar(&reason, "reason", "", "bounded withdrawal reason code")
 	_ = command.MarkFlagRequired("object-id")
@@ -119,7 +131,8 @@ func intentWithdrawCommand() *cobra.Command {
 }
 
 func intentListCommand() *cobra.Command {
-	return &cobra.Command{Use: "list", Short: "List the durable local Intent publication journal", Args: cobra.NoArgs,
+	return &cobra.Command{
+		Use: "list", Short: "List the durable local Intent publication journal", Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			cfg, err := internal.LoadConfig()
 			if err != nil {
@@ -130,7 +143,8 @@ func intentListCommand() *cobra.Command {
 				return err
 			}
 			return json.NewEncoder(command.OutOrStdout()).Encode(records)
-		}}
+		},
+	}
 }
 
 type publicationRuntime struct {
@@ -204,9 +218,18 @@ func openPublicationRuntime(ctx context.Context) (*publicationRuntime, error) {
 	if err != nil {
 		return fail(err)
 	}
-	engine := &openfoxearning.Engine{OwnerID: cfg.Earning.OwnerID, AgentID: cfg.Earning.AgentID, MandateDigest: cfg.Earning.MandateDigest,
-		Gates: configuredFeatureGates(cfg.Earning), Authority: authority, Collector: openfoxearning.Collector{Authority: authorities},
-		PublicationSinks: map[string]openfoxearning.PublicationSink{}, Operations: operations}
+	engine := &openfoxearning.Engine{
+		OwnerID:       cfg.Earning.OwnerID,
+		AgentID:       cfg.Earning.AgentID,
+		MandateDigest: cfg.Earning.MandateDigest,
+		Gates: configuredFeatureGates(
+			cfg.Earning,
+		),
+		Authority:        authority,
+		Collector:        openfoxearning.Collector{Authority: authorities},
+		PublicationSinks: map[string]openfoxearning.PublicationSink{},
+		Operations:       operations,
+	}
 	engine.OutcomePublicationSinks = map[string]openfoxearning.OutcomePublicationSink{}
 	engine.OutcomePublicationPolicy = configuredOutcomePublicationPolicy(cfg.Earning.Outcome)
 	for _, carrier := range cfg.Earning.Carriers {
@@ -224,7 +247,11 @@ func openPublicationRuntime(ctx context.Context) (*publicationRuntime, error) {
 			engine.Collector.Carriers = append(engine.Collector.Carriers,
 				openfoxearning.DirectoryCarrier{CarrierID: carrier.ID, Directory: carrier.Directory})
 			if cfg.Earning.Outcome.PublicPublicationEnabled {
-				outcomeSink, openErr := openfoxearning.OpenDirectoryOutcomeCarrier(filepath.Join(carrier.Directory, "operation-outcomes"), carrier.ID, authority)
+				outcomeSink, openErr := openfoxearning.OpenDirectoryOutcomeCarrier(
+					filepath.Join(carrier.Directory, "operation-outcomes"),
+					carrier.ID,
+					authority,
+				)
 				if openErr != nil {
 					return fail(openErr)
 				}
@@ -232,19 +259,35 @@ func openPublicationRuntime(ctx context.Context) (*publicationRuntime, error) {
 				engine.OutcomePublicationSinks[carrier.ID] = outcomeSink
 			}
 		} else {
-			sink, openErr := openfoxearning.NewHTTPPublicationSink(carrier.ID, carrier.Endpoint, carrier.RelayToken.String(), 30*time.Second)
+			sink, openErr := openfoxearning.NewHTTPPublicationSink(
+				carrier.ID,
+				carrier.Endpoint,
+				carrier.RelayToken.String(),
+				30*time.Second,
+			)
 			if openErr != nil {
 				return fail(openErr)
 			}
 			engine.PublicationSinks[carrier.ID] = sink
-			reader, openErr := openfoxearning.NewHTTPCarrier(carrier.ID, carrier.Endpoint, carrier.ReadToken.String(), 30*time.Second)
+			reader, openErr := openfoxearning.NewHTTPCarrier(
+				carrier.ID,
+				carrier.Endpoint,
+				carrier.ReadToken.String(),
+				30*time.Second,
+			)
 			if openErr != nil {
 				return fail(openErr)
 			}
 			engine.Collector.Carriers = append(engine.Collector.Carriers, reader)
 			if cfg.Earning.Outcome.PublicPublicationEnabled {
-				outcomeSink, openErr := openfoxearning.NewHTTPOutcomeCarrier(carrier.ID, configuredOutcomeCarrierEndpoint(carrier.Endpoint),
-					carrier.ReadToken.String(), carrier.RelayToken.String(), carrier.OutcomeReceiptPublicKey, 30*time.Second)
+				outcomeSink, openErr := openfoxearning.NewHTTPOutcomeCarrier(
+					carrier.ID,
+					configuredOutcomeCarrierEndpoint(carrier.Endpoint),
+					carrier.ReadToken.String(),
+					carrier.RelayToken.String(),
+					carrier.OutcomeReceiptPublicKey,
+					30*time.Second,
+				)
 				if openErr != nil {
 					return fail(openErr)
 				}
@@ -254,7 +297,12 @@ func openPublicationRuntime(ctx context.Context) (*publicationRuntime, error) {
 		runtime.CarrierIDs = append(runtime.CarrierIDs, carrier.ID)
 	}
 	sort.Strings(runtime.CarrierIDs)
-	fence, err := authority.AcquireWriter(ctx, authorityInstanceID(cfg.Earning, "earning-publication"), configuredWriterScopes(cfg.Earning), time.Hour)
+	fence, err := authority.AcquireWriter(
+		ctx,
+		authorityInstanceID(cfg.Earning, "earning-publication"),
+		configuredWriterScopes(cfg.Earning),
+		time.Hour,
+	)
 	if err != nil {
 		return fail(err)
 	}
@@ -274,11 +322,22 @@ func openPublicationRuntime(ctx context.Context) (*publicationRuntime, error) {
 		openfoxearning.InventorySourceFunc(func(context.Context) (openfoxearning.InventorySnapshot, error) {
 			return configuredInventory(cfg.Earning, authority, time.Now().UTC()), nil
 		}),
-		identityKey, openfoxearning.PublicationPolicy{MinimumTTL: time.Duration(publication.MinimumTTLSeconds) * time.Second,
-			MaximumTTL: time.Duration(publication.MaximumTTLSeconds) * time.Second, MinimumMarginPPM: publication.MinimumMarginPPM,
-			MaximumPriceChangePPM: publication.MaximumPriceChangePPM, MaximumActive: publication.MaximumActive,
-			MaximumRevisionsPerObject: publication.MaximumRevisionsPerObject, MaximumPublicationsPerPeriod: publication.MaximumPublicationsPerPeriod,
-			Period: time.Duration(publication.PeriodSeconds) * time.Second, AllowedAudiences: append([]string(nil), publication.AllowedAudiences...), AllowDemand: publication.AllowDemand})
+		identityKey, openfoxearning.PublicationPolicy{
+			MinimumTTL: time.Duration(publication.MinimumTTLSeconds) * time.Second,
+			MaximumTTL: time.Duration(
+				publication.MaximumTTLSeconds,
+			) * time.Second,
+			MinimumMarginPPM:             publication.MinimumMarginPPM,
+			MaximumPriceChangePPM:        publication.MaximumPriceChangePPM,
+			MaximumActive:                publication.MaximumActive,
+			MaximumRevisionsPerObject:    publication.MaximumRevisionsPerObject,
+			MaximumPublicationsPerPeriod: publication.MaximumPublicationsPerPeriod,
+			Period: time.Duration(
+				publication.PeriodSeconds,
+			) * time.Second,
+			AllowedAudiences: append([]string(nil), publication.AllowedAudiences...),
+			AllowDemand:      publication.AllowDemand,
+		})
 	if err != nil {
 		return fail(err)
 	}
@@ -291,7 +350,8 @@ func decodeBoundedJSONFile(path string, maximum int64, target any) error {
 		return errors.New("input path must be canonical and absolute")
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() <= 0 || info.Size() > maximum {
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() <= 0 ||
+		info.Size() > maximum {
 		return errors.New("input is not a bounded regular file")
 	}
 	file, err := os.Open(path)
@@ -312,7 +372,8 @@ func decodeBoundedJSONFile(path string, maximum int64, target any) error {
 
 func reconcileCommand() *cobra.Command {
 	var apply bool
-	command := &cobra.Command{Use: "reconcile", Short: "Inspect or safely apply deterministic earning-ledger repairs", Args: cobra.NoArgs,
+	command := &cobra.Command{
+		Use: "reconcile", Short: "Inspect or safely apply deterministic earning-ledger repairs", Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			cfg, err := internal.LoadConfig()
 			if err != nil {
@@ -330,11 +391,18 @@ func reconcileCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			engine := &openfoxearning.Engine{OwnerID: cfg.Earning.OwnerID, AgentID: cfg.Earning.AgentID,
-				MandateDigest: cfg.Earning.MandateDigest, Authority: authority, Operations: operations}
+			engine := &openfoxearning.Engine{
+				OwnerID: cfg.Earning.OwnerID, AgentID: cfg.Earning.AgentID,
+				MandateDigest: cfg.Earning.MandateDigest, Authority: authority, Operations: operations,
+			}
 			var report openfoxearning.ReconciliationReport
 			if apply {
-				fence, acquireErr := authority.AcquireWriter(command.Context(), authorityInstanceID(cfg.Earning, "earning-reconciler"), []string{"portfolio.release"}, 10*time.Minute)
+				fence, acquireErr := authority.AcquireWriter(
+					command.Context(),
+					authorityInstanceID(cfg.Earning, "earning-reconciler"),
+					[]string{"portfolio.release"},
+					10*time.Minute,
+				)
 				if acquireErr != nil {
 					return acquireErr
 				}
@@ -348,48 +416,60 @@ func reconcileCommand() *cobra.Command {
 			encoder := json.NewEncoder(command.OutOrStdout())
 			encoder.SetIndent("", "  ")
 			return encoder.Encode(report)
-		}}
-	command.Flags().BoolVar(&apply, "apply", false, "apply only deterministic writer-fenced repairs; default is dry-run")
+		},
+	}
+	command.Flags().
+		BoolVar(&apply, "apply", false, "apply only deterministic writer-fenced repairs; default is dry-run")
 	return command
 }
 
 func operationsCommand() *cobra.Command {
-	return &cobra.Command{Use: "operations", Short: "Show durable pause and drain controls", Args: cobra.NoArgs, RunE: func(command *cobra.Command, _ []string) error {
-		controller, err := configuredOperations()
-		if err != nil {
-			return err
-		}
-		revision, scopes, audit := controller.Snapshot()
-		if len(audit) > 100 {
-			audit = audit[len(audit)-100:]
-		}
-		encoder := json.NewEncoder(command.OutOrStdout())
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(struct {
-			Revision uint64                                     `json:"revision"`
-			Scopes   []openfoxearning.OperationalScopeStateView `json:"scopes"`
-			Audit    []openfoxearning.OperationalAuditRecord    `json:"recent_audit"`
-		}{revision, scopes, audit})
-	}}
+	return &cobra.Command{
+		Use:   "operations",
+		Short: "Show durable pause and drain controls",
+		Args:  cobra.NoArgs,
+		RunE: func(command *cobra.Command, _ []string) error {
+			controller, err := configuredOperations()
+			if err != nil {
+				return err
+			}
+			revision, scopes, audit := controller.Snapshot()
+			if len(audit) > 100 {
+				audit = audit[len(audit)-100:]
+			}
+			encoder := json.NewEncoder(command.OutOrStdout())
+			encoder.SetIndent("", "  ")
+			return encoder.Encode(struct {
+				Revision uint64                                     `json:"revision"`
+				Scopes   []openfoxearning.OperationalScopeStateView `json:"scopes"`
+				Audit    []openfoxearning.OperationalAuditRecord    `json:"recent_audit"`
+			}{revision, scopes, audit})
+		},
+	}
 }
 
 func modeCommand(name string, mode openfoxearning.OperationalMode) *cobra.Command {
 	var scope, reason string
-	command := &cobra.Command{Use: name, Short: name + " an autonomous earning scope", Args: cobra.NoArgs, RunE: func(command *cobra.Command, _ []string) error {
-		controller, err := configuredOperations()
-		if err != nil {
-			return err
-		}
-		current, err := user.Current()
-		if err != nil || current.Uid == "" {
-			return errors.New("cannot authenticate local operator identity")
-		}
-		record, err := controller.SetMode("local-uid:"+current.Uid, scope, mode, reason)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(command.OutOrStdout()).Encode(record)
-	}}
+	command := &cobra.Command{
+		Use:   name,
+		Short: name + " an autonomous earning scope",
+		Args:  cobra.NoArgs,
+		RunE: func(command *cobra.Command, _ []string) error {
+			controller, err := configuredOperations()
+			if err != nil {
+				return err
+			}
+			current, err := user.Current()
+			if err != nil || current.Uid == "" {
+				return errors.New("cannot authenticate local operator identity")
+			}
+			record, err := controller.SetMode("local-uid:"+current.Uid, scope, mode, reason)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(command.OutOrStdout()).Encode(record)
+		},
+	}
 	command.Flags().StringVar(&scope, "scope", "*", "scope name or * for all scopes")
 	command.Flags().StringVar(&reason, "reason", "", "required audit reason")
 	_ = command.MarkFlagRequired("reason")
@@ -418,7 +498,8 @@ func scoutCommand() *cobra.Command {
 	var modes, classes, keywords []string
 	var taxonomy string
 	var limit uint32
-	command := &cobra.Command{Use: "scout", Short: "Find and economically assess signed Intents without side effects", Args: cobra.NoArgs,
+	command := &cobra.Command{
+		Use: "scout", Short: "Find and economically assess signed Intents without side effects", Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			cfg, err := internal.LoadConfig()
 			if err != nil {
@@ -441,12 +522,20 @@ func scoutCommand() *cobra.Command {
 					kind = "http"
 				}
 				if kind == "directory" {
-					carriers = append(carriers, openfoxearning.DirectoryCarrier{CarrierID: configured.ID, Directory: configured.Directory})
+					carriers = append(
+						carriers,
+						openfoxearning.DirectoryCarrier{CarrierID: configured.ID, Directory: configured.Directory},
+					)
 					continue
 				}
-				carrier, err := openfoxearning.NewHTTPCarrier(configured.ID, configured.Endpoint, configured.ReadToken.String(), 15*time.Second)
-				if err != nil {
-					return err
+				carrier, carrierErr := openfoxearning.NewHTTPCarrier(
+					configured.ID,
+					configured.Endpoint,
+					configured.ReadToken.String(),
+					15*time.Second,
+				)
+				if carrierErr != nil {
+					return carrierErr
 				}
 				carriers = append(carriers, carrier)
 			}
@@ -461,19 +550,41 @@ func scoutCommand() *cobra.Command {
 			now := time.Now().UTC()
 			capabilities := make([]openfoxearning.Capability, 0, len(cfg.Earning.Capabilities))
 			for _, capability := range cfg.Earning.Capabilities {
-				capabilities = append(capabilities, openfoxearning.Capability{Namespace: capability.Namespace, Identifier: capability.Identifier,
-					Version: capability.Version, State: openfoxearning.CapabilityReady, Authority: cfg.Earning.OwnerID,
-					EvidenceDigest: capability.EvidenceDigest, RevocationGeneration: 1, ExpiresAtUnix: uint64(now.Add(2 * time.Minute).Unix())})
+				capabilities = append(capabilities, openfoxearning.Capability{
+					Namespace:            capability.Namespace,
+					Identifier:           capability.Identifier,
+					Version:              capability.Version,
+					State:                openfoxearning.CapabilityReady,
+					Authority:            cfg.Earning.OwnerID,
+					EvidenceDigest:       capability.EvidenceDigest,
+					RevocationGeneration: 1,
+					ExpiresAtUnix:        uint64(now.Add(2 * time.Minute).Unix()),
+				})
 			}
 			adapters := append([]string(nil), cfg.Earning.SettlementAdapters...)
 			sort.Strings(adapters)
-			inventory := openfoxearning.InventorySnapshot{OwnerID: cfg.Earning.OwnerID, AgentID: cfg.Earning.AgentID,
-				CreatedAtUnix: uint64(now.Unix()), ExpiresAtUnix: uint64(now.Add(2 * time.Minute).Unix()), SourceGeneration: 1,
-				PortfolioRevision: 1, PolicyRevision: 1, ConsistencyToken: fmt.Sprintf("startup:%d", now.UnixNano()), Capabilities: capabilities,
-				Available: openfoxearning.ResourceCapacity{CPUUnits: cfg.Earning.Resources.CPUUnits, MemoryBytes: cfg.Earning.Resources.MemoryBytes,
-					StorageBytes: cfg.Earning.Resources.StorageBytes, ModelTokens: cfg.Earning.Resources.ModelTokens,
-					APIAtomicBudget: cfg.Earning.Resources.APIAtomicBudget, Concurrency: cfg.Earning.Resources.Concurrency},
-				SupportedSettlementAdapters: adapters}
+			inventory := openfoxearning.InventorySnapshot{
+				OwnerID: cfg.Earning.OwnerID,
+				AgentID: cfg.Earning.AgentID,
+				CreatedAtUnix: uint64(
+					now.Unix(),
+				),
+				ExpiresAtUnix:     uint64(now.Add(2 * time.Minute).Unix()),
+				SourceGeneration:  1,
+				PortfolioRevision: 1,
+				PolicyRevision:    1,
+				ConsistencyToken:  fmt.Sprintf("startup:%d", now.UnixNano()),
+				Capabilities:      capabilities,
+				Available: openfoxearning.ResourceCapacity{
+					CPUUnits:        cfg.Earning.Resources.CPUUnits,
+					MemoryBytes:     cfg.Earning.Resources.MemoryBytes,
+					StorageBytes:    cfg.Earning.Resources.StorageBytes,
+					ModelTokens:     cfg.Earning.Resources.ModelTokens,
+					APIAtomicBudget: cfg.Earning.Resources.APIAtomicBudget,
+					Concurrency:     cfg.Earning.Resources.Concurrency,
+				},
+				SupportedSettlementAdapters: adapters,
+			}
 			query := openfoxearning.IntentQuery{TaxonomyPrefix: taxonomy, Keywords: keywords, MaximumResults: limit}
 			for _, value := range modes {
 				query.Modes = append(query.Modes, commerce.IntentMode(strings.ToUpper(value)))
@@ -504,7 +615,8 @@ func scoutCommand() *cobra.Command {
 			encoder := json.NewEncoder(command.OutOrStdout())
 			encoder.SetIndent("", "  ")
 			return encoder.Encode(assessments)
-		}}
+		},
+	}
 	command.Flags().StringSliceVar(&modes, "mode", nil, "Intent mode filter (repeatable)")
 	command.Flags().StringSliceVar(&classes, "subject-class", nil, "subject class filter (repeatable)")
 	command.Flags().StringSliceVar(&keywords, "keyword", nil, "exact normalized keyword filter (repeatable)")
@@ -518,7 +630,8 @@ func runCommand() *cobra.Command {
 	var keywords []string
 	var taxonomy string
 	var limit uint32
-	command := &cobra.Command{Use: "run", Short: "Run the durable autonomous opportunity worker", Args: cobra.NoArgs,
+	command := &cobra.Command{
+		Use: "run", Short: "Run the durable autonomous opportunity worker", Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			cfg, err := internal.LoadConfig()
 			if err != nil {
@@ -624,10 +737,20 @@ func runCommand() *cobra.Command {
 						return err
 					}
 				}
-				engine := &openfoxearning.Engine{OwnerID: cfg.Earning.OwnerID, AgentID: cfg.Earning.AgentID, MandateDigest: cfg.Earning.MandateDigest,
-					MinimumIndependentCarriers: int(cfg.Earning.MinimumIndependentCarriers), Gates: configuredFeatureGates(cfg.Earning),
-					Collector: collector, Authority: authority, Operations: operations, PublicationSinks: map[string]openfoxearning.PublicationSink{},
-					OutcomePublicationSinks: map[string]openfoxearning.OutcomePublicationSink{}}
+				engine := &openfoxearning.Engine{
+					OwnerID:       cfg.Earning.OwnerID,
+					AgentID:       cfg.Earning.AgentID,
+					MandateDigest: cfg.Earning.MandateDigest,
+					MinimumIndependentCarriers: int(
+						cfg.Earning.MinimumIndependentCarriers,
+					),
+					Gates:                   configuredFeatureGates(cfg.Earning),
+					Collector:               collector,
+					Authority:               authority,
+					Operations:              operations,
+					PublicationSinks:        map[string]openfoxearning.PublicationSink{},
+					OutcomePublicationSinks: map[string]openfoxearning.OutcomePublicationSink{},
+				}
 				engine.OutcomePublicationPolicy = configuredOutcomePublicationPolicy(cfg.Earning.Outcome)
 				if messenger != nil {
 					engine.Sink = &openfoxearning.MessengerSink{Client: messenger}
@@ -640,13 +763,23 @@ func runCommand() *cobra.Command {
 					if fence.Body.ExpiresAtUnix > uint64(time.Now().UTC().Add(5*time.Minute).Unix()) {
 						return fence, nil
 					}
-					acquired, err := authority.AcquireWriter(ctx, authorityInstanceID(cfg.Earning, "earning-worker"), configuredWriterScopes(cfg.Earning), time.Hour)
+					acquired, err := authority.AcquireWriter(
+						ctx,
+						authorityInstanceID(cfg.Earning, "earning-worker"),
+						configuredWriterScopes(cfg.Earning),
+						time.Hour,
+					)
 					if err == nil {
 						fence = acquired
 					}
 					return acquired, err
 				}
-				outcomeRecorder, recorderErr := configuredOutcomeRecorder(cfg.Earning, authority, identityKey, fenceSource)
+				outcomeRecorder, recorderErr := configuredOutcomeRecorder(
+					cfg.Earning,
+					authority,
+					identityKey,
+					fenceSource,
+				)
 				if recorderErr != nil {
 					return recorderErr
 				}
@@ -666,17 +799,21 @@ func runCommand() *cobra.Command {
 					handler = contactHandler
 				}
 				if cfg.Earning.Gates.Agreement {
-					verifier := openfoxearning.AgreementEvidenceRouter{AgentAuthority: authorities,
-						Profiles: map[string]openfoxearning.ExternalAgreementEvidenceVerifier{}}
+					verifier := openfoxearning.AgreementEvidenceRouter{
+						AgentAuthority: authorities,
+						Profiles:       map[string]openfoxearning.ExternalAgreementEvidenceVerifier{},
+					}
 					agreementPostpaid := make([]string, 0, len(cfg.Earning.SettlementAdapters))
 					for _, adapter := range cfg.Earning.SettlementAdapters {
 						if adapter == "tos.payment.direct.v1" ||
-							cfg.Earning.ExternalSettlement.Enabled && adapter == cfg.Earning.ExternalSettlement.AdapterURI {
+							cfg.Earning.ExternalSettlement.Enabled &&
+								adapter == cfg.Earning.ExternalSettlement.AdapterURI {
 							agreementPostpaid = append(agreementPostpaid, adapter)
 						}
 					}
 					agreementPrerequisite := openfoxearning.AdapterPrerequisitePolicy{
-						LocalAgentID: cfg.Earning.AgentID, PostpaidAdapters: agreementPostpaid}
+						LocalAgentID: cfg.Earning.AgentID, PostpaidAdapters: agreementPostpaid,
+					}
 					agreementPolicy := openfoxearning.BoundedAgreementAdmissionPolicy{
 						LocalAgentID: cfg.Earning.AgentID,
 						MaximumOutgoingPaymentAtomic: effectiveOutgoingPayment(
@@ -684,26 +821,46 @@ func runCommand() *cobra.Command {
 						),
 						MaximumLossAtomic: cfg.Earning.Policy.MaximumLossAtomic, Portfolio: authority,
 					}
-					agreementAutonomy = &openfoxearning.AgreementAutonomy{Coordinator: openfoxearning.AgreementCoordinator{
-						Inbox: openfoxearning.AgreementInbox{Client: messenger}, Authority: authority, Verifier: verifier},
+					agreementAutonomy = &openfoxearning.AgreementAutonomy{
+						Coordinator: openfoxearning.AgreementCoordinator{
+							Inbox: openfoxearning.AgreementInbox{
+								Client: messenger,
+							},
+							Authority: authority,
+							Verifier:  verifier,
+						},
 						Engine: engine, Inventory: collector.Inventory, Policy: agreementPolicy,
-						Planner: openfoxearning.BoundedEngagementPlanner{OwnerID: cfg.Earning.OwnerID,
-							AgentID: cfg.Earning.AgentID, ComputeUnitsPerExecution: 1}, Prerequisite: agreementPrerequisite,
-						IdentityKey: identityKey, Verifier: verifier, Fence: fenceSource}
+						Planner: openfoxearning.BoundedEngagementPlanner{
+							OwnerID: cfg.Earning.OwnerID,
+							AgentID: cfg.Earning.AgentID, ComputeUnitsPerExecution: 1,
+						}, Prerequisite: agreementPrerequisite,
+						IdentityKey: identityKey, Verifier: verifier, Fence: fenceSource,
+					}
 				}
 				if cfg.Earning.PrivateHandoff.Enabled {
-					privateRuntime, privateErr := openPrivateHandoffRuntime(cfg.Earning, engine, messenger, identityKey, authorities, fenceSource)
+					privateRuntime, privateErr := openPrivateHandoffRuntime(
+						cfg.Earning,
+						engine,
+						messenger,
+						identityKey,
+						authorities,
+						fenceSource,
+					)
 					if privateErr != nil {
 						return privateErr
 					}
 					defer privateRuntime.Close()
 					privateHandoffAutonomy = privateRuntime.Autonomy
 				}
-				if cfg.Earning.Gates.Execution || cfg.Earning.Gates.DirectPayment || cfg.Earning.Gates.ExternalSettlement {
+				if cfg.Earning.Gates.Execution || cfg.Earning.Gates.DirectPayment ||
+					cfg.Earning.Gates.ExternalSettlement {
 					var gate *commercegate.Gate
 					if cfg.Earning.Gates.Execution {
 						var gateErr error
-						gate, gateErr = commercegate.Open(filepath.Join(cfg.Earning.StateDir, "execution-gate"), authority)
+						gate, gateErr = commercegate.Open(
+							filepath.Join(cfg.Earning.StateDir, "execution-gate"),
+							authority,
+						)
 						if gateErr != nil {
 							return gateErr
 						}
@@ -711,29 +868,57 @@ func runCommand() *cobra.Command {
 					}
 					postpaid := make([]string, 0, 1)
 					for _, adapter := range cfg.Earning.SettlementAdapters {
-						if adapter == "tos.payment.direct.v1" || cfg.Earning.ExternalSettlement.Enabled && adapter == cfg.Earning.ExternalSettlement.AdapterURI {
+						if adapter == "tos.payment.direct.v1" ||
+							cfg.Earning.ExternalSettlement.Enabled &&
+								adapter == cfg.Earning.ExternalSettlement.AdapterURI {
 							postpaid = append(postpaid, adapter)
 						}
 					}
-					prerequisite := openfoxearning.AdapterPrerequisitePolicy{LocalAgentID: cfg.Earning.AgentID, PostpaidAdapters: postpaid}
+					prerequisite := openfoxearning.AdapterPrerequisitePolicy{
+						LocalAgentID:     cfg.Earning.AgentID,
+						PostpaidAdapters: postpaid,
+					}
 					outputDirectory := filepath.Join(cfg.Earning.StateDir, "deliverables")
-					engagementAutonomy = &openfoxearning.EngagementAutonomy{Engine: engine, Inventory: collector.Inventory,
-						Planner:      openfoxearning.BoundedEngagementPlanner{OwnerID: cfg.Earning.OwnerID, AgentID: cfg.Earning.AgentID, ComputeUnitsPerExecution: 1},
-						Prerequisite: prerequisite, Gate: gate, Fence: fenceSource,
-						Scheduler: &openfoxearning.SchedulerService{Authority: authority, OwnerID: cfg.Earning.OwnerID,
-							AgentID: cfg.Earning.AgentID, MandateDigest: cfg.Earning.MandateDigest}}
+					engagementAutonomy = &openfoxearning.EngagementAutonomy{
+						Engine:    engine,
+						Inventory: collector.Inventory,
+						Planner: openfoxearning.BoundedEngagementPlanner{
+							OwnerID:                  cfg.Earning.OwnerID,
+							AgentID:                  cfg.Earning.AgentID,
+							ComputeUnitsPerExecution: 1,
+						},
+						Prerequisite: prerequisite,
+						Gate:         gate,
+						Fence:        fenceSource,
+						Scheduler: &openfoxearning.SchedulerService{
+							Authority: authority, OwnerID: cfg.Earning.OwnerID,
+							AgentID: cfg.Earning.AgentID, MandateDigest: cfg.Earning.MandateDigest,
+						},
+					}
 					var learningAcquisitionFence capabilitycontrol.CapabilityAcquisitionFence
 					if cfg.Earning.Gates.Execution {
 						capabilitySettings := cfg.Earning.TrustedCapability
-						controlAuthority, authorityErr := capabilitycontrol.OpenHTTPSControlAuthorityFromFile(capabilitySettings.ControlAuthorityEndpoint, capabilitySettings.ControlAuthorityTokenFile, capabilitySettings.ControlAuthorityPublicKey)
+						controlAuthority, authorityErr := capabilitycontrol.OpenHTTPSControlAuthorityFromFile(
+							capabilitySettings.ControlAuthorityEndpoint,
+							capabilitySettings.ControlAuthorityTokenFile,
+							capabilitySettings.ControlAuthorityPublicKey,
+						)
 						if authorityErr != nil {
 							return fmt.Errorf("external trusted capability authority startup failed: %w", authorityErr)
 						}
-						capabilityStore, capabilityAuthority, capabilityErr := capabilitycontrol.OpenProduction(capabilitycontrol.ProductionStoreOptions{
-							ProjectionRoot:                capabilitySettings.ProjectionDirectory,
-							PublisherObservationDirectory: capabilitySettings.PublisherObservationDirectory,
-							DomainKind:                    trusted.DomainOwnerLocal,
-							DomainID:                      []byte(cfg.Earning.OwnerID), OwnerID: []byte(cfg.Earning.OwnerID), AgentID: []byte(cfg.Earning.AgentID), Authority: controlAuthority})
+						capabilityStore, capabilityAuthority, capabilityErr := capabilitycontrol.OpenProduction(
+							capabilitycontrol.ProductionStoreOptions{
+								ProjectionRoot:                capabilitySettings.ProjectionDirectory,
+								PublisherObservationDirectory: capabilitySettings.PublisherObservationDirectory,
+								DomainKind:                    trusted.DomainOwnerLocal,
+								DomainID: []byte(
+									cfg.Earning.OwnerID,
+								),
+								OwnerID:   []byte(cfg.Earning.OwnerID),
+								AgentID:   []byte(cfg.Earning.AgentID),
+								Authority: controlAuthority,
+							},
+						)
 						if capabilityErr != nil {
 							_ = controlAuthority.Close()
 							return fmt.Errorf("trusted capability runtime startup failed: %w", capabilityErr)
@@ -741,11 +926,16 @@ func runCommand() *cobra.Command {
 						defer capabilityStore.Close()
 						defer capabilityAuthority.Close()
 						learningAcquisitionFence = controlAuthority
-						engagementAutonomy.Capability = openfoxearning.ProductionTrustedCapabilityAdmission{Store: capabilityStore,
-							BundleDirectory: capabilitySettings.ExecutionBundleDirectory}
+						engagementAutonomy.Capability = openfoxearning.ProductionTrustedCapabilityAdmission{
+							Store:           capabilityStore,
+							BundleDirectory: capabilitySettings.ExecutionBundleDirectory,
+						}
 					}
-					paymentBuilder := openfoxearning.DirectPaymentRequestBuilder{OwnerID: cfg.Earning.OwnerID,
-						AgentID: cfg.Earning.AgentID, ExternalAdapters: map[string]openfoxearning.ExternalAdapterIdentity{}}
+					paymentBuilder := openfoxearning.DirectPaymentRequestBuilder{
+						OwnerID:          cfg.Earning.OwnerID,
+						AgentID:          cfg.Earning.AgentID,
+						ExternalAdapters: map[string]openfoxearning.ExternalAdapterIdentity{},
+					}
 					if cfg.Earning.Gates.Execution {
 						workspace := cfg.WorkspacePath()
 						if err := os.MkdirAll(workspace, 0o700); err != nil {
@@ -761,14 +951,18 @@ func runCommand() *cobra.Command {
 						if learningErr != nil {
 							return learningErr
 						}
-						engagementAutonomy.Runners = openfoxearning.AgreementRunnerFactoryFunc(func(record openfoxearning.EngagementRecord) (openfoxearning.AgreementRunner, error) {
-							return openfoxearning.LLMTaskRunner{
-								Provider: llm, Model: model, Agreement: record.Agreement.Body,
-								OutputDirectory: outputDirectory, SkillWorkspace: workspace, Learning: learning,
-								AgentContext: agentContext.BuildSystemPromptWithCache,
-							}, nil
-						})
-						engagementAutonomy.Delivery = openfoxearning.MessengerDeliverySink{Messenger: &openfoxearning.MessengerSink{Client: messenger}}
+						engagementAutonomy.Runners = openfoxearning.AgreementRunnerFactoryFunc(
+							func(record openfoxearning.EngagementRecord) (openfoxearning.AgreementRunner, error) {
+								return openfoxearning.LLMTaskRunner{
+									Provider: llm, Model: model, Agreement: record.Agreement.Body,
+									OutputDirectory: outputDirectory, SkillWorkspace: workspace, Learning: learning,
+									AgentContext: agentContext.BuildSystemPromptWithCache,
+								}, nil
+							},
+						)
+						engagementAutonomy.Delivery = openfoxearning.MessengerDeliverySink{
+							Messenger: &openfoxearning.MessengerSink{Client: messenger},
+						}
 					}
 					if cfg.Earning.Gates.DirectPayment {
 						payment := cfg.Earning.TOSPayment
@@ -782,22 +976,45 @@ func runCommand() *cobra.Command {
 						if interval == 0 {
 							interval = time.Second
 						}
-						sink := &openfoxearning.TOSCTLPaymentSink{Authority: authority, Executable: payment.Executable, ConfigPath: payment.ConfigPath,
-							Wallet: payment.Wallet, SourceAccount: payment.SourceAccount, NetworkGlobalID: payment.NetworkGlobalID,
-							RelayNetworkDomain: &network,
-							FeeReserveNanoTOS:  payment.FeeReserveNanoTOS, QuorumConfigPaths: append([]string(nil), payment.QuorumConfigPaths...),
-							MaximumTransactions: payment.MaximumTransactions, VaultURL: payment.VaultURL, EvidenceDirectory: payment.EvidenceDirectory,
-							ResolveAttempts: payment.ResolveAttempts, ResolveInterval: interval}
-						engagementAutonomy.Payment = &openfoxearning.PaymentService{Engine: engine, Sink: sink, Verifier: sink}
+						sink := &openfoxearning.TOSCTLPaymentSink{
+							Authority:           authority,
+							Executable:          payment.Executable,
+							ConfigPath:          payment.ConfigPath,
+							Wallet:              payment.Wallet,
+							SourceAccount:       payment.SourceAccount,
+							NetworkGlobalID:     payment.NetworkGlobalID,
+							RelayNetworkDomain:  &network,
+							FeeReserveNanoTOS:   payment.FeeReserveNanoTOS,
+							QuorumConfigPaths:   append([]string(nil), payment.QuorumConfigPaths...),
+							MaximumTransactions: payment.MaximumTransactions,
+							VaultURL:            payment.VaultURL,
+							EvidenceDirectory:   payment.EvidenceDirectory,
+							ResolveAttempts:     payment.ResolveAttempts,
+							ResolveInterval:     interval,
+						}
+						engagementAutonomy.Payment = &openfoxearning.PaymentService{
+							Engine:   engine,
+							Sink:     sink,
+							Verifier: sink,
+						}
 					}
 					if cfg.Earning.Gates.ExternalSettlement {
 						external := cfg.Earning.ExternalSettlement
-						certificate, roots, tlsErr := loadTLSIdentity(external.ClientCertFile, external.ClientKeyFile, external.CAFile, false)
+						certificate, roots, tlsErr := loadTLSIdentity(
+							external.ClientCertFile,
+							external.ClientKeyFile,
+							external.CAFile,
+							false,
+						)
 						if tlsErr != nil {
 							return tlsErr
 						}
-						httpClient, clientErr := openfoxearning.NewExternalPaymentHTTPClient(certificate, roots, external.ServerName,
-							time.Duration(external.TimeoutMillis)*time.Millisecond)
+						httpClient, clientErr := openfoxearning.NewExternalPaymentHTTPClient(
+							certificate,
+							roots,
+							external.ServerName,
+							time.Duration(external.TimeoutMillis)*time.Millisecond,
+						)
 						if clientErr != nil {
 							return clientErr
 						}
@@ -807,18 +1024,27 @@ func runCommand() *cobra.Command {
 							return keyErr
 						}
 						pins := openfoxearning.ExternalPaymentAttestorPins{external.AttestorID: {
-							AdapterURI: external.AdapterURI, PublicKey: attestorKey}}
-						sink, sinkErr := openfoxearning.NewExternalAttestedPaymentSink(external.Endpoint, external.AdapterURI, httpClient, pins)
+							AdapterURI: external.AdapterURI, PublicKey: attestorKey,
+						}}
+						sink, sinkErr := openfoxearning.NewExternalAttestedPaymentSink(
+							external.Endpoint,
+							external.AdapterURI,
+							httpClient,
+							pins,
+						)
 						if sinkErr != nil {
 							return sinkErr
 						}
 						if engagementAutonomy.Payments == nil {
 							engagementAutonomy.Payments = map[string]*openfoxearning.PaymentService{}
 						}
-						engagementAutonomy.Payments[external.AdapterURI] = &openfoxearning.PaymentService{Engine: engine, Sink: sink,
-							Verifier: sink, ExternalSettlement: true}
+						engagementAutonomy.Payments[external.AdapterURI] = &openfoxearning.PaymentService{
+							Engine: engine, Sink: sink,
+							Verifier: sink, ExternalSettlement: true,
+						}
 						paymentBuilder.ExternalAdapters[external.AdapterURI] = openfoxearning.ExternalAdapterIdentity{
-							SystemID: external.SystemID, AdapterProfileDigest: external.AdapterProfileDigest}
+							SystemID: external.SystemID, AdapterProfileDigest: external.AdapterProfileDigest,
+						}
 					}
 					engagementAutonomy.PaymentBuilder = paymentBuilder
 				}
@@ -829,14 +1055,22 @@ func runCommand() *cobra.Command {
 							kind = "http"
 						}
 						if kind == "directory" {
-							sink, openErr := openfoxearning.OpenDirectoryPublicationSink(carrier.Directory, carrier.ID, authority)
+							sink, openErr := openfoxearning.OpenDirectoryPublicationSink(
+								carrier.Directory,
+								carrier.ID,
+								authority,
+							)
 							if openErr != nil {
 								return openErr
 							}
 							defer sink.Close()
 							engine.PublicationSinks[carrier.ID] = sink
 							if cfg.Earning.Outcome.PublicPublicationEnabled {
-								outcomeSink, openErr := openfoxearning.OpenDirectoryOutcomeCarrier(filepath.Join(carrier.Directory, "operation-outcomes"), carrier.ID, authority)
+								outcomeSink, openErr := openfoxearning.OpenDirectoryOutcomeCarrier(
+									filepath.Join(carrier.Directory, "operation-outcomes"),
+									carrier.ID,
+									authority,
+								)
 								if openErr != nil {
 									return openErr
 								}
@@ -844,14 +1078,25 @@ func runCommand() *cobra.Command {
 								engine.OutcomePublicationSinks[carrier.ID] = outcomeSink
 							}
 						} else {
-							sink, openErr := openfoxearning.NewHTTPPublicationSink(carrier.ID, carrier.Endpoint, carrier.RelayToken.String(), 30*time.Second)
+							sink, openErr := openfoxearning.NewHTTPPublicationSink(
+								carrier.ID,
+								carrier.Endpoint,
+								carrier.RelayToken.String(),
+								30*time.Second,
+							)
 							if openErr != nil {
 								return openErr
 							}
 							engine.PublicationSinks[carrier.ID] = sink
 							if cfg.Earning.Outcome.PublicPublicationEnabled {
-								outcomeSink, openErr := openfoxearning.NewHTTPOutcomeCarrier(carrier.ID, configuredOutcomeCarrierEndpoint(carrier.Endpoint),
-									carrier.ReadToken.String(), carrier.RelayToken.String(), carrier.OutcomeReceiptPublicKey, 30*time.Second)
+								outcomeSink, openErr := openfoxearning.NewHTTPOutcomeCarrier(
+									carrier.ID,
+									configuredOutcomeCarrierEndpoint(carrier.Endpoint),
+									carrier.ReadToken.String(),
+									carrier.RelayToken.String(),
+									carrier.OutcomeReceiptPublicKey,
+									30*time.Second,
+								)
 								if openErr != nil {
 									return openErr
 								}
@@ -860,12 +1105,28 @@ func runCommand() *cobra.Command {
 						}
 					}
 					publication := cfg.Earning.Publication
-					manager, openErr := openfoxearning.OpenPublicationManager(filepath.Join(cfg.Earning.StateDir, "publications"), engine, collector.Inventory,
-						identityKey, openfoxearning.PublicationPolicy{MinimumTTL: time.Duration(publication.MinimumTTLSeconds) * time.Second,
-							MaximumTTL: time.Duration(publication.MaximumTTLSeconds) * time.Second, MinimumMarginPPM: publication.MinimumMarginPPM,
-							MaximumPriceChangePPM: publication.MaximumPriceChangePPM, MaximumActive: publication.MaximumActive,
-							MaximumRevisionsPerObject: publication.MaximumRevisionsPerObject, MaximumPublicationsPerPeriod: publication.MaximumPublicationsPerPeriod,
-							Period: time.Duration(publication.PeriodSeconds) * time.Second, AllowedAudiences: append([]string(nil), publication.AllowedAudiences...), AllowDemand: publication.AllowDemand})
+					manager, openErr := openfoxearning.OpenPublicationManager(
+						filepath.Join(cfg.Earning.StateDir, "publications"),
+						engine,
+						collector.Inventory,
+						identityKey,
+						openfoxearning.PublicationPolicy{
+							MinimumTTL: time.Duration(publication.MinimumTTLSeconds) * time.Second,
+							MaximumTTL: time.Duration(
+								publication.MaximumTTLSeconds,
+							) * time.Second,
+							MinimumMarginPPM:             publication.MinimumMarginPPM,
+							MaximumPriceChangePPM:        publication.MaximumPriceChangePPM,
+							MaximumActive:                publication.MaximumActive,
+							MaximumRevisionsPerObject:    publication.MaximumRevisionsPerObject,
+							MaximumPublicationsPerPeriod: publication.MaximumPublicationsPerPeriod,
+							Period: time.Duration(
+								publication.PeriodSeconds,
+							) * time.Second,
+							AllowedAudiences: append([]string(nil), publication.AllowedAudiences...),
+							AllowDemand:      publication.AllowDemand,
+						},
+					)
 					if openErr != nil {
 						return openErr
 					}
@@ -882,10 +1143,14 @@ func runCommand() *cobra.Command {
 						AgentContext:         agentContext.BuildSystemPromptWithCache,
 					}
 					if agreementAutonomy != nil {
-						negotiator := openfoxearning.DemandApplicationNegotiator{Publications: manager,
-							Engine: engine, Inventory: collector.Inventory, Fence: fenceSource,
-							Compiler: openfoxearning.DemandAgreementCompiler{LocalAgentID: cfg.Earning.AgentID,
-								MaximumTTL: time.Duration(publication.MaximumTTLSeconds) * time.Second}}
+						negotiator := openfoxearning.DemandApplicationNegotiator{
+							Publications: manager,
+							Engine:       engine, Inventory: collector.Inventory, Fence: fenceSource,
+							Compiler: openfoxearning.DemandAgreementCompiler{
+								LocalAgentID: cfg.Earning.AgentID,
+								MaximumTTL:   time.Duration(publication.MaximumTTLSeconds) * time.Second,
+							},
+						}
 						agreementAutonomy.Coordinator.ApplicationHandler = negotiator
 					}
 					carrierIDs := make([]string, 0, len(cfg.Earning.Carriers))
@@ -893,7 +1158,11 @@ func runCommand() *cobra.Command {
 						carrierIDs = append(carrierIDs, carrier.ID)
 					}
 					sort.Strings(carrierIDs)
-					publicationAutonomy = &openfoxearning.PublicationAutonomy{Manager: manager, CarrierIDs: carrierIDs, Fence: fenceSource}
+					publicationAutonomy = &openfoxearning.PublicationAutonomy{
+						Manager:    manager,
+						CarrierIDs: carrierIDs,
+						Fence:      fenceSource,
+					}
 				}
 			}
 			interval := time.Duration(cfg.Earning.IntervalSeconds) * time.Second
@@ -904,16 +1173,27 @@ func runCommand() *cobra.Command {
 			if timeout == 0 {
 				timeout = time.Minute
 			}
-			service := &openfoxearning.AutonomousService{Collector: collector, Handler: handler, Operations: operations,
+			service := &openfoxearning.AutonomousService{
+				Collector: collector, Handler: handler, Operations: operations,
 				Agreements: agreementAutonomy, PrivateHandoffs: privateHandoffAutonomy,
 				Engagements: engagementAutonomy, Publications: publicationAutonomy,
-				Config: openfoxearning.AutonomousServiceConfig{Query: openfoxearning.IntentQuery{TaxonomyPrefix: taxonomy, Keywords: keywords, MaximumResults: limit},
-					Interval: interval, MaxJitter: time.Duration(cfg.Earning.JitterSeconds) * time.Second, CycleTimeout: timeout}}
+				Config: openfoxearning.AutonomousServiceConfig{
+					Query: openfoxearning.IntentQuery{
+						TaxonomyPrefix: taxonomy,
+						Keywords:       keywords,
+						MaximumResults: limit,
+					},
+					Interval:     interval,
+					MaxJitter:    time.Duration(cfg.Earning.JitterSeconds) * time.Second,
+					CycleTimeout: timeout,
+				},
+			}
 			if once {
 				return service.RunCycle(command.Context())
 			}
 			return service.Run(command.Context())
-		}}
+		},
+	}
 	command.Flags().BoolVar(&once, "once", false, "run exactly one acquisition cycle")
 	command.Flags().StringSliceVar(&keywords, "keyword", nil, "exact normalized keyword filter")
 	command.Flags().StringVar(&taxonomy, "taxonomy-prefix", "", "taxonomy prefix filter")
@@ -922,14 +1202,19 @@ func runCommand() *cobra.Command {
 }
 
 func configuredShortlist(settings config.EarningSettings) openfoxearning.ShortlistPolicy {
-	return openfoxearning.ShortlistPolicy{Size: settings.Acquisition.ShortlistSize,
-		MaximumPerIssuer: settings.Acquisition.MaximumPerIssuer, MaximumPerSource: settings.Acquisition.MaximumPerSource,
-		MaximumPerTaxonomy: settings.Acquisition.MaximumPerTaxonomy, MaximumPerValueBand: settings.Acquisition.MaximumPerValueBand,
-		ExplorationPercent: settings.Acquisition.ExplorationPercent}
+	return openfoxearning.ShortlistPolicy{
+		Size:                settings.Acquisition.ShortlistSize,
+		MaximumPerIssuer:    settings.Acquisition.MaximumPerIssuer,
+		MaximumPerSource:    settings.Acquisition.MaximumPerSource,
+		MaximumPerTaxonomy:  settings.Acquisition.MaximumPerTaxonomy,
+		MaximumPerValueBand: settings.Acquisition.MaximumPerValueBand,
+		ExplorationPercent:  settings.Acquisition.ExplorationPercent,
+	}
 }
 
 func configuredFeatureGates(settings config.EarningSettings) openfoxearning.FeatureGates {
-	return openfoxearning.FeatureGates{ObserveOnly: settings.ObserveOnly, Publication: settings.Gates.Publication,
+	return openfoxearning.FeatureGates{
+		ObserveOnly: settings.ObserveOnly, Publication: settings.Gates.Publication,
 		Contact: settings.Gates.Contact, Agreement: settings.Gates.Agreement, Execution: settings.Gates.Execution,
 		DirectPayment: settings.Gates.DirectPayment, ExternalSettlement: settings.Gates.ExternalSettlement,
 		AgentGuarantor: settings.Gates.AgentGuarantor,
@@ -955,7 +1240,22 @@ func configuredWriterScopes(settings config.EarningSettings) []string {
 		scopes = append(scopes, "publication.publish", "publication.withdraw")
 	}
 	if settings.Gates.Execution {
-		scopes = append(scopes, "billing.materialize", "billing.resolve", "content.delete", "content.upload", "delivery.release", "execution.prepare", "execution.start", "executor.effect", "portfolio.release", "portfolio.reserve", "reconcile.apply", "schedule.dependency.transition", "schedule.entry.transition")
+		scopes = append(
+			scopes,
+			"billing.materialize",
+			"billing.resolve",
+			"content.delete",
+			"content.upload",
+			"delivery.release",
+			"execution.prepare",
+			"execution.start",
+			"executor.effect",
+			"portfolio.release",
+			"portfolio.reserve",
+			"reconcile.apply",
+			"schedule.dependency.transition",
+			"schedule.entry.transition",
+		)
 	}
 	if settings.Gates.DirectPayment {
 		scopes = append(scopes, "billing.resolve", "payment.domain-bound")
@@ -964,11 +1264,25 @@ func configuredWriterScopes(settings config.EarningSettings) []string {
 		scopes = append(scopes, "billing.resolve", "settlement.external")
 	}
 	if settings.Gates.AgentGuarantor {
-		scopes = append(scopes, "commercial.quote.close", "commercial.quote.issue", "collateral.transition",
-			"conditional.claim-decision.admit", "conditional.claim-filing.close", "conditional.claim.decide",
-			"conditional.claim.ingress", "conditional.claim.submit", "conditional.claim.transition",
-			"conditional.obligation.transition", "messenger.send", "payment.direct", "payment.domain-bound", "portfolio.release",
-			"portfolio.reserve", "settlement.external")
+		scopes = append(
+			scopes,
+			"commercial.quote.close",
+			"commercial.quote.issue",
+			"collateral.transition",
+			"conditional.claim-decision.admit",
+			"conditional.claim-filing.close",
+			"conditional.claim.decide",
+			"conditional.claim.ingress",
+			"conditional.claim.submit",
+			"conditional.claim.transition",
+			"conditional.obligation.transition",
+			"messenger.send",
+			"payment.direct",
+			"payment.domain-bound",
+			"portfolio.release",
+			"portfolio.reserve",
+			"settlement.external",
+		)
 	}
 	sort.Strings(scopes)
 	write := 0
@@ -988,7 +1302,8 @@ func earningHasSideEffects(settings config.EarningSettings) bool {
 }
 
 func configuredOutcomeRecorder(settings config.EarningSettings, authority openfoxearning.EconomicAuthority,
-	identityKey ed25519.PrivateKey, fenceSource openfoxearning.WriterFenceProvider) (*openfoxearning.ManagedOutcomeRecorder, error) {
+	identityKey ed25519.PrivateKey, fenceSource openfoxearning.WriterFenceProvider,
+) (*openfoxearning.ManagedOutcomeRecorder, error) {
 	if authority == nil || len(identityKey) != ed25519.PrivateKeySize || fenceSource == nil {
 		return nil, errors.New("operation outcome recorder requires authority, identity key, and Writer Fence source")
 	}
@@ -1023,18 +1338,22 @@ func configuredOutcomeRecorder(settings config.EarningSettings, authority openfo
 	if networkID == "" {
 		networkID = "openfox:local"
 	}
-	return &openfoxearning.ManagedOutcomeRecorder{Directory: filepath.Join(settings.StateDir, "operation-outcomes"),
-		OwnerID: settings.OwnerID, AgentID: settings.AgentID, AuthorityID: settings.AuthorityID,
+	return &openfoxearning.ManagedOutcomeRecorder{
+		Directory: filepath.Join(settings.StateDir, "operation-outcomes"),
+		OwnerID:   settings.OwnerID, AgentID: settings.AgentID, AuthorityID: settings.AuthorityID,
 		Purpose: "economic-side-effects", CohortScopeDigest: cohortScope, NetworkID: networkID,
 		AudienceDescriptor: "local-private", OperationAuthority: authorityRecord, OperationKey: identityKey,
-		FenceSource: fenceSource, FenceResolver: authority, AppendAuthority: authority}, nil
+		FenceSource: fenceSource, FenceResolver: authority, AppendAuthority: authority,
+	}, nil
 }
 
 func configuredOutcomeCarrierEndpoint(intentEndpoint string) string {
 	return strings.TrimSuffix(intentEndpoint, "/v1/intents") + "/v1/operations"
 }
 
-func configuredOutcomePublicationPolicy(settings config.EarningOutcomeSettings) openfoxearning.OutcomePublicationPolicy {
+func configuredOutcomePublicationPolicy(
+	settings config.EarningOutcomeSettings,
+) openfoxearning.OutcomePublicationPolicy {
 	if !settings.PublicPublicationEnabled {
 		return nil
 	}
@@ -1046,8 +1365,10 @@ func configuredOutcomePublicationPolicy(settings config.EarningOutcomeSettings) 
 	for _, profile := range settings.AllowedAssertionProfiles {
 		profiles[profile] = struct{}{}
 	}
-	return openfoxearning.PublicOutcomePublicationPolicyV1{AllowedAudiencePolicyDigests: audiences,
-		AllowedAssertionProfiles: profiles, AllowExtensions: settings.AllowExtensions}
+	return openfoxearning.PublicOutcomePublicationPolicyV1{
+		AllowedAudiencePolicyDigests: audiences,
+		AllowedAssertionProfiles:     profiles, AllowExtensions: settings.AllowExtensions,
+	}
 }
 
 func configuredSettlementParameters(input map[string]string) map[string][]byte {
@@ -1072,7 +1393,8 @@ func configuredSupplyOfferPolicies(settings config.EarningSettings) []openfoxear
 			MaximumUnitCostAtomic: offer.MaximumUnitCostAtomic, SettlementAdapterURI: offer.SettlementAdapterURI,
 			TaxonomyPrefixes:  append([]string(nil), offer.TaxonomyPrefixes...),
 			RequiredKeywords:  append([]string(nil), offer.RequiredKeywords...),
-			MinimumTTLSeconds: offer.MinimumTTLSeconds, MaximumTTLSeconds: offer.MaximumTTLSeconds})
+			MinimumTTLSeconds: offer.MinimumTTLSeconds, MaximumTTLSeconds: offer.MaximumTTLSeconds,
+		})
 	}
 	return policies
 }
@@ -1085,10 +1407,18 @@ func configuredCarriers(settings config.EarningSettings) ([]openfoxearning.Carri
 			kind = "http"
 		}
 		if kind == "directory" {
-			carriers = append(carriers, openfoxearning.DirectoryCarrier{CarrierID: configured.ID, Directory: configured.Directory})
+			carriers = append(
+				carriers,
+				openfoxearning.DirectoryCarrier{CarrierID: configured.ID, Directory: configured.Directory},
+			)
 			continue
 		}
-		carrier, err := openfoxearning.NewHTTPCarrier(configured.ID, configured.Endpoint, configured.ReadToken.String(), 30*time.Second)
+		carrier, err := openfoxearning.NewHTTPCarrier(
+			configured.ID,
+			configured.Endpoint,
+			configured.ReadToken.String(),
+			30*time.Second,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -1101,23 +1431,46 @@ func configuredContentResolver(settings config.EarningSettings) openfoxearning.I
 	if len(settings.Retrieval.AllowedOrigins) == 0 {
 		return nil
 	}
-	return openfoxearning.SecureIntentContentResolver{Retriever: commerce.SecureContentRetriever{Policy: commerce.ContentRetrievalPolicy{
-		SchemaVersion: 1, AllowedOrigins: append([]string(nil), settings.Retrieval.AllowedOrigins...),
-		MaxRedirects: settings.Retrieval.MaximumRedirects, MaxConnections: settings.Retrieval.MaximumConnections,
-		MaxResponseHeaderBytes: settings.Retrieval.MaximumResponseHeaderBytes, MaxCompressedBytes: settings.Retrieval.MaximumCompressedBytes,
-		MaxDecodedBytes: settings.Retrieval.MaximumDecodedBytes, TimeoutMillis: settings.Retrieval.TimeoutMillis}}}
+	return openfoxearning.SecureIntentContentResolver{
+		Retriever: commerce.SecureContentRetriever{Policy: commerce.ContentRetrievalPolicy{
+			SchemaVersion:          1,
+			AllowedOrigins:         append([]string(nil), settings.Retrieval.AllowedOrigins...),
+			MaxRedirects:           settings.Retrieval.MaximumRedirects,
+			MaxConnections:         settings.Retrieval.MaximumConnections,
+			MaxResponseHeaderBytes: settings.Retrieval.MaximumResponseHeaderBytes,
+			MaxCompressedBytes:     settings.Retrieval.MaximumCompressedBytes,
+			MaxDecodedBytes:        settings.Retrieval.MaximumDecodedBytes,
+			TimeoutMillis:          settings.Retrieval.TimeoutMillis,
+		}},
+	}
 }
 
-func configuredInventory(settings config.EarningSettings, authority openfoxearning.EconomicAuthority, now time.Time) openfoxearning.InventorySnapshot {
+func configuredInventory(
+	settings config.EarningSettings,
+	authority openfoxearning.EconomicAuthority,
+	now time.Time,
+) openfoxearning.InventorySnapshot {
 	capabilities := make([]openfoxearning.Capability, 0, len(settings.Capabilities))
 	for _, capability := range settings.Capabilities {
-		capabilities = append(capabilities, openfoxearning.Capability{Namespace: capability.Namespace, Identifier: capability.Identifier,
-			Version: capability.Version, State: openfoxearning.CapabilityReady, Authority: settings.OwnerID, EvidenceDigest: capability.EvidenceDigest,
-			RevocationGeneration: 1, ExpiresAtUnix: uint64(now.Add(10 * time.Minute).Unix())})
+		capabilities = append(capabilities, openfoxearning.Capability{
+			Namespace:            capability.Namespace,
+			Identifier:           capability.Identifier,
+			Version:              capability.Version,
+			State:                openfoxearning.CapabilityReady,
+			Authority:            settings.OwnerID,
+			EvidenceDigest:       capability.EvidenceDigest,
+			RevocationGeneration: 1,
+			ExpiresAtUnix:        uint64(now.Add(10 * time.Minute).Unix()),
+		})
 	}
-	available := openfoxearning.ResourceCapacity{CPUUnits: settings.Resources.CPUUnits, MemoryBytes: settings.Resources.MemoryBytes,
-		StorageBytes: settings.Resources.StorageBytes, ModelTokens: settings.Resources.ModelTokens, APIAtomicBudget: settings.Resources.APIAtomicBudget,
-		Concurrency: settings.Resources.Concurrency}
+	available := openfoxearning.ResourceCapacity{
+		CPUUnits:        settings.Resources.CPUUnits,
+		MemoryBytes:     settings.Resources.MemoryBytes,
+		StorageBytes:    settings.Resources.StorageBytes,
+		ModelTokens:     settings.Resources.ModelTokens,
+		APIAtomicBudget: settings.Resources.APIAtomicBudget,
+		Concurrency:     settings.Resources.Concurrency,
+	}
 	portfolioRevision := uint64(1)
 	if authority != nil {
 		revision, _, reservations := authority.Snapshot()
@@ -1138,10 +1491,21 @@ func configuredInventory(settings config.EarningSettings, authority openfoxearni
 			}
 		}
 	}
-	return openfoxearning.InventorySnapshot{OwnerID: settings.OwnerID, AgentID: settings.AgentID, CreatedAtUnix: uint64(now.Unix()),
-		ExpiresAtUnix: uint64(now.Add(10 * time.Minute).Unix()), SourceGeneration: 1, PortfolioRevision: portfolioRevision, PolicyRevision: 1,
-		ConsistencyToken: fmt.Sprintf("runtime:%d", now.UnixNano()), Capabilities: capabilities,
-		Available: available, SupportedSettlementAdapters: append([]string(nil), settings.SettlementAdapters...)}
+	return openfoxearning.InventorySnapshot{
+		OwnerID:       settings.OwnerID,
+		AgentID:       settings.AgentID,
+		CreatedAtUnix: uint64(now.Unix()),
+		ExpiresAtUnix: uint64(
+			now.Add(10 * time.Minute).Unix(),
+		),
+		SourceGeneration:            1,
+		PortfolioRevision:           portfolioRevision,
+		PolicyRevision:              1,
+		ConsistencyToken:            fmt.Sprintf("runtime:%d", now.UnixNano()),
+		Capabilities:                capabilities,
+		Available:                   available,
+		SupportedSettlementAdapters: append([]string(nil), settings.SettlementAdapters...),
+	}
 }
 
 func loadOrCreateNamedKey(directory, name string) (ed25519.PrivateKey, error) {
@@ -1176,7 +1540,8 @@ func loadOrCreateNamedKey(directory, name string) (ed25519.PrivateKey, error) {
 }
 
 func readNamedPrivateKey(path string, info os.FileInfo) (ed25519.PrivateKey, error) {
-	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 || info.Size() != ed25519.PrivateKeySize {
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 ||
+		info.Size() != ed25519.PrivateKeySize {
 		return nil, errors.New("private key file is invalid")
 	}
 	raw, err := os.ReadFile(path)
@@ -1187,7 +1552,8 @@ func readNamedPrivateKey(path string, info os.FileInfo) (ed25519.PrivateKey, err
 }
 
 func statusCommand() *cobra.Command {
-	return &cobra.Command{Use: "status", Short: "Show fail-closed earning gates without secrets", Args: cobra.NoArgs,
+	return &cobra.Command{
+		Use: "status", Short: "Show fail-closed earning gates without secrets", Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			cfg, err := internal.LoadConfig()
 			if err != nil {
@@ -1217,9 +1583,15 @@ func statusCommand() *cobra.Command {
 				AllowedAudiencePolicyCount   int  `json:"allowed_audience_policy_count"`
 				AllowedAssertionProfileCount int  `json:"allowed_assertion_profile_count"`
 				HTTPReceiptKeysPinned        bool `json:"http_receipt_keys_pinned"`
-			}{cfg.Earning.Enabled && earningHasSideEffects(cfg.Earning), cfg.Earning.Outcome.PublicPublicationEnabled,
-				len(cfg.Earning.Outcome.AllowedAudiencePolicyDigests), len(cfg.Earning.Outcome.AllowedAssertionProfiles),
-				httpOutcomeReceiptKeysPinned}
+			}{
+				cfg.Earning.Enabled && earningHasSideEffects(cfg.Earning),
+				cfg.Earning.Outcome.PublicPublicationEnabled,
+				len(
+					cfg.Earning.Outcome.AllowedAudiencePolicyDigests,
+				),
+				len(cfg.Earning.Outcome.AllowedAssertionProfiles),
+				httpOutcomeReceiptKeysPinned,
+			}
 			output := struct {
 				Enabled                    bool     `json:"enabled"`
 				Mode                       string   `json:"mode"`
@@ -1233,11 +1605,13 @@ func statusCommand() *cobra.Command {
 			encoder := json.NewEncoder(command.OutOrStdout())
 			encoder.SetIndent("", "  ")
 			return encoder.Encode(output)
-		}}
+		},
+	}
 }
 
 func registryCommand() *cobra.Command {
-	return &cobra.Command{Use: "action-registry", Short: "Print the released semantic side-effect registry", Args: cobra.NoArgs,
+	return &cobra.Command{
+		Use: "action-registry", Short: "Print the released semantic side-effect registry", Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			encoder := json.NewEncoder(command.OutOrStdout())
 			encoder.SetIndent("", "  ")
@@ -1245,5 +1619,6 @@ func registryCommand() *cobra.Command {
 				return fmt.Errorf("encode action registry: %w", err)
 			}
 			return nil
-		}}
+		},
+	}
 }

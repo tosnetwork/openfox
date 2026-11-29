@@ -5,21 +5,19 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/tosnetwork/ai/protocol/pkg/agentpacketrelay"
 	"github.com/tosnetwork/ai/protocol/pkg/agentpacketseal"
 )
 
 func TestTheOfferFileCarriesTheProvidersKeyCardAndRefusesAForeignOne(t *testing.T) {
 	_, offer, _ := publishedOffer(t)
-	clock := newRelayClock()
-	agents := relayAgents()
-	relay := startFakeRelay(t, clock)
-	provider := newRelayTestNode(t, clock, offer.ProviderAgentID, agents, relay)
-	stranger := newRelayTestNode(t, clock, relayThird, agents, relay)
+	net := newRailNet(t, 2)
+	provider := newRelayTestNode(t, net, offer.ProviderAgentID)
+	stranger := newRelayTestNode(t, net, relayThird)
 	offer.KeyCard = provider.card()
 	raw, err := EncodeOfferFile(offer, time.Unix(1_900_000_000, 0))
 	if err != nil {
@@ -73,9 +71,8 @@ func TestTheOfferFileCarriesTheProvidersKeyCardAndRefusesAForeignOne(t *testing.
 }
 
 func TestTheTaskCarriesTheBuyersCardInsideItsSignedHeader(t *testing.T) {
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	buyer := newRelayTestNode(t, clock, testBuyer, relayAgents(), relay)
+	net := newRailNet(t, 2)
+	buyer := newRelayTestNode(t, net, testBuyer)
 	card := base64.StdEncoding.EncodeToString(buyer.card())
 	task := Task{Header: TaskHeader{
 		BuyerAgentID: testBuyer, BuyerWallet: "0:" + strings.Repeat("ab", 32), CapabilityID: relayCapability,
@@ -102,12 +99,10 @@ func TestTheTaskCarriesTheBuyersCardInsideItsSignedHeader(t *testing.T) {
 }
 
 func TestTheProviderTakesOnlyTheTaskSendersOwnCard(t *testing.T) {
-	clock := newRelayClock()
-	agents := relayAgents()
-	relay := startFakeRelay(t, clock)
-	seller := newRelayTestNode(t, clock, testSeller, agents, relay)
-	buyer := newRelayTestNode(t, clock, testBuyer, agents, relay)
-	third := newRelayTestNode(t, clock, relayThird, agents, relay)
+	net := newRailNet(t, 2)
+	seller := newRelayTestNode(t, net, testSeller)
+	buyer := newRelayTestNode(t, net, testBuyer)
+	third := newRelayTestNode(t, net, relayThird)
 	provider := &Provider{config: ProviderConfig{Cards: seller.cards}}
 	message := Message{SenderAgentID: testBuyer}
 	withCard := func(raw []byte) Task {
@@ -129,10 +124,10 @@ func TestTheProviderTakesOnlyTheTaskSendersOwnCard(t *testing.T) {
 }
 
 func TestTheBuyersCardCoversTheRequestDeadlinesWithinTheCardBound(t *testing.T) {
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	node := newRelayTestNode(t, clock, testBuyer, relayAgents(), relay)
-	buyer := &Buyer{config: BuyerConfig{RelayKeys: node.carrier.Keys}}
+	net := newRailNet(t, 2)
+	clock := net.clock
+	node := newRelayTestNode(t, net, testBuyer)
+	buyer := &Buyer{config: BuyerConfig{RelayKeys: node.carrier}}
 	now := uint64(clock.Now().Unix())
 	encoded, err := buyer.ownKeyCard(context.Background(), PurchaseRecord{
 		ResponseDeadline: now + 2*86400, RefundDeadline: now + 10*86400,
@@ -182,35 +177,7 @@ func TestRelayURLsMustBeCanonicalAndPlaintextOnlyOnLoopback(t *testing.T) {
 	if err != nil || sorted[0] != "http://127.0.0.1:8080" || sorted[1] != "https://a.example/r" {
 		t.Fatalf("sorted = %v %v", sorted, err)
 	}
-	if _, err := dialRelay("http://relay.example"); err == nil {
+	if _, err := agentpacketrelay.NewV2Client("http://relay.example", nil, time.Now); err == nil {
 		t.Error("a plaintext relay outside loopback was dialed")
-	}
-}
-
-func TestTheRoutedTransportPrefersDirectThenRelayThenMessenger(t *testing.T) {
-	clock := newRelayClock()
-	relay := startFakeRelay(t, clock)
-	seller := newRelayTestNode(t, clock, testSeller, relayAgents(), relay)
-	buyer := newRelayTestNode(t, clock, testBuyer, relayAgents(), relay)
-	seller.learn(buyer)
-	routed := RoutedTransport{Relay: seller.carrier.Transport, Direct: DirectTransport{
-		Peers: map[string]string{relayThird: "/run/peer.sock"},
-	}}
-	if routed.Route(relayThird) != RouteDirect || routed.Route(testBuyer) != RouteRelay ||
-		routed.Route(relayStranger) != RouteNone {
-		t.Fatalf("routes: %s %s %s", routed.Route(relayThird), routed.Route(testBuyer), routed.Route(relayStranger))
-	}
-	routed.Fallback = &recordingTransport{}
-	if routed.Route(relayStranger) != RouteMessenger || routed.Route(testBuyer) != RouteRelay {
-		t.Fatal("a recipient with a card left the relay")
-	}
-	if _, err := openPacketTransport(NodeConfig{AgentID: testSeller}, seller.carrier.Transport); err != nil {
-		t.Fatalf("a relay-only node has no transport: %v", err)
-	}
-	if err := seller.carrier.Transport.Send(context.Background(), OutboundPacket{
-		RecipientAgentID: testBuyer, JSON: bytes.Repeat([]byte{'{'}, maxPacketJSON+1),
-		IdempotencyKey: "idem_" + strings.Repeat("0a", 32), ExpiresAtUnix: uint64(clock.Now().Unix()) + 60,
-	}); !errors.Is(err, ErrRelayPacketTooLarge) {
-		t.Fatalf("an oversized packet: %v", err)
 	}
 }

@@ -305,7 +305,12 @@ func (coordinator *GuarantorProviderCoordinator) CloseCoverage(ctx context.Conte
 			return GuarantorCloseCoverageResult{}, err
 		}
 	}
-	contextValue := guarantor.CoverageClosureEvidenceContextV1{SchemaVersion: 1,
+	releaseNotBefore := uint64(now.Unix())
+	if position.Terms.CollateralTerms != nil && position.Terms.CollateralTerms.ReleaseNotBeforeUnix > releaseNotBefore {
+		releaseNotBefore = position.Terms.CollateralTerms.ReleaseNotBeforeUnix
+	}
+	contextValue := guarantor.CoverageClosureEvidenceContextV1{
+		SchemaVersion:               1,
 		CoverageAgreementBodyDigest: agreementDigest, CoverageObligationID: position.Record.CoverageObligationID,
 		ClaimFilingCloseReceiptDigest: filingReceiptDigest, CoverageCancellationReceiptDigest: cancellationDigest,
 		CoverageEndCommitmentDigest: endDigest, FilingCloseReason: filingReason, CoverageEndReason: endReason,
@@ -316,7 +321,8 @@ func (coordinator *GuarantorProviderCoordinator) CloseCoverage(ctx context.Conte
 		CumulativeApprovedAmount:  commerce.AtomicAmountV1{Asset: asset, AmountAtomic: approved.String()},
 		CumulativePaidAmount:      commerce.AtomicAmountV1{Asset: asset, AmountAtomic: paid.String()},
 		CumulativeDefaultedAmount: commerce.AtomicAmountV1{Asset: asset, AmountAtomic: defaulted.String()},
-		OutstandingApprovedAmount: zero, ReleaseNotBeforeUnix: uint64(now.Unix())}
+		OutstandingApprovedAmount: zero, ReleaseNotBeforeUnix: releaseNotBefore,
+	}
 	contextDigest, err := guarantor.CoverageClosureEvidenceContextDigestV1(contextValue)
 	if err != nil {
 		return GuarantorCloseCoverageResult{}, err
@@ -424,30 +430,49 @@ func (coordinator *GuarantorProviderCoordinator) CloseCoverage(ctx context.Conte
 	if err != nil {
 		return GuarantorCloseCoverageResult{}, err
 	}
-	terminalBody := guarantor.TerminalClaimSetBodyV1{SchemaVersion: 1, CoverageAgreementBodyDigest: agreementDigest,
-		CoverageObligationID:            position.Record.CoverageObligationID,
-		ClaimAdmissionProfileDigest:     position.Terms.ClaimAdmissionProfile.ProfileDigest,
-		ClaimAdmissionAuthoritySubjects: append([]string(nil), position.Terms.ClaimAdmissionAuthoritySubjects...),
-		ClaimAdmissionLogID:             claimLogID, ClaimFilingCloseReceiptDigest: filingReceiptDigest,
-		CoverageCancellationReceiptDigest: cancellationDigest, CoverageEndCommitmentDigest: endDigest,
-		FilingCloseReason: filingReason, CoverageEndReason: endReason, IncidentEligibilityEndsAtUnix: incidentEnd,
-		CoverageEndEvidenceDigest: endCommitment.CoverageEndEvidenceDigest,
-		ActivationEvidenceDigest:  activationDigest, CoverageClosureReason: closureReason,
-		ResolutionTargetTerminalState: targetTerminalState, FilingCloseCoverageRevision: frozen.Record.CoverageRevision,
-		CoverageClosureContextDigest: contextDigest, CoverageClosureEvidenceSetDigest: closureEvidenceSetDigest,
+	terminalBody := guarantor.TerminalClaimSetBodyV1{
+		SchemaVersion:                      1,
+		CoverageAgreementBodyDigest:        agreementDigest,
+		CoverageObligationID:               position.Record.CoverageObligationID,
+		ClaimAdmissionProfileDigest:        position.Terms.ClaimAdmissionProfile.ProfileDigest,
+		ClaimAdmissionAuthoritySubjects:    append([]string(nil), position.Terms.ClaimAdmissionAuthoritySubjects...),
+		ClaimAdmissionLogID:                claimLogID,
+		ClaimFilingCloseReceiptDigest:      filingReceiptDigest,
+		CoverageCancellationReceiptDigest:  cancellationDigest,
+		CoverageEndCommitmentDigest:        endDigest,
+		FilingCloseReason:                  filingReason,
+		CoverageEndReason:                  endReason,
+		IncidentEligibilityEndsAtUnix:      incidentEnd,
+		CoverageEndEvidenceDigest:          endCommitment.CoverageEndEvidenceDigest,
+		ActivationEvidenceDigest:           activationDigest,
+		CoverageClosureReason:              closureReason,
+		ResolutionTargetTerminalState:      targetTerminalState,
+		FilingCloseCoverageRevision:        filingReceipt.Body.ClosedCoverageRevision,
+		CoverageClosureContextDigest:       contextDigest,
+		CoverageClosureEvidenceSetDigest:   closureEvidenceSetDigest,
 		TransitionEvidenceProjectionDigest: transitionProjectionDigest,
-		PriorCoverageRevision:              frozen.Record.CoverageRevision, ReleasePendingCoverageRevision: releasePending.Record.CoverageRevision,
-		AdmissionHighWater: uint64(len(bundles)), ClaimAdmissionLogRoot: frozen.Record.ClaimAdmissionLogRoot,
-		ClaimResolutions: claimRefs, CumulativeApprovedAmount: commerce.AtomicAmountV1{Asset: asset, AmountAtomic: approved.String()},
-		CumulativePaidAmount:      commerce.AtomicAmountV1{Asset: asset, AmountAtomic: paid.String()},
-		CumulativeDefaultedAmount: commerce.AtomicAmountV1{Asset: asset, AmountAtomic: defaulted.String()},
-		OutstandingApprovedAmount: zero, ClaimSetRevision: 1, FilingClosedAtUnix: uint64(now.Unix()),
-		AllClaimsTerminalAtUnix: uint64(now.Unix()), ReleaseNotBeforeUnix: uint64(now.Unix()),
-		AuthorizedActionDigest: closureActionDigest, StableActionID: closureAction.StableActionID,
-		ExactRequestDigest: closureAction.ExactRequestDigest, WriterGeneration: closureAction.WriterGeneration,
-		WriterFenceDigest: closureAction.WriterFenceDigest, CreatedAtUnix: uint64(now.Unix()),
-		RequiredExtensions: append([]guarantor.ProfileRefV1(nil), position.Terms.RequiredExtensions...),
-		OptionalExtensions: append([]guarantor.ProfileRefV1(nil), position.Terms.OptionalExtensions...)}
+		PriorCoverageRevision:              frozen.Record.CoverageRevision,
+		ReleasePendingCoverageRevision:     releasePending.Record.CoverageRevision,
+		AdmissionHighWater:                 uint64(len(bundles)),
+		ClaimAdmissionLogRoot:              frozen.Record.ClaimAdmissionLogRoot,
+		ClaimResolutions:                   claimRefs,
+		CumulativeApprovedAmount:           commerce.AtomicAmountV1{Asset: asset, AmountAtomic: approved.String()},
+		CumulativePaidAmount:               commerce.AtomicAmountV1{Asset: asset, AmountAtomic: paid.String()},
+		CumulativeDefaultedAmount:          commerce.AtomicAmountV1{Asset: asset, AmountAtomic: defaulted.String()},
+		OutstandingApprovedAmount:          zero,
+		ClaimSetRevision:                   1,
+		FilingClosedAtUnix:                 filingReceipt.Body.ClosedAtUnix,
+		AllClaimsTerminalAtUnix:            uint64(now.Unix()),
+		ReleaseNotBeforeUnix:               releaseNotBefore,
+		AuthorizedActionDigest:             closureActionDigest,
+		StableActionID:                     closureAction.StableActionID,
+		ExactRequestDigest:                 closureAction.ExactRequestDigest,
+		WriterGeneration:                   closureAction.WriterGeneration,
+		WriterFenceDigest:                  closureAction.WriterFenceDigest,
+		CreatedAtUnix:                      uint64(now.Unix()),
+		RequiredExtensions:                 append([]guarantor.ProfileRefV1(nil), position.Terms.RequiredExtensions...),
+		OptionalExtensions:                 append([]guarantor.ProfileRefV1(nil), position.Terms.OptionalExtensions...),
+	}
 	terminalBodyDigest, err := guarantor.Digest("tos.service.agent-guarantor-terminal-claim-set-body.v1", terminalBody)
 	if err != nil {
 		return GuarantorCloseCoverageResult{}, fmt.Errorf("digest terminal claim set body: %w", err)
@@ -482,6 +507,9 @@ func (coordinator *GuarantorProviderCoordinator) CloseCoverage(ctx context.Conte
 			return GuarantorCloseCoverageResult{FilingCloseReceipt: filingReceipt, TerminalClaimSet: terminalSet}, err
 		}
 	}
+	if err = requireGuarantorReleaseDue(terminalBody, now); err != nil {
+		return GuarantorCloseCoverageResult{FilingCloseReceipt: filingReceipt, TerminalClaimSet: terminalSet}, err
+	}
 	disposition, err := guarantor.ComputeExposureDispositionV1(input.Offer.ExposureAdmissionReceipt, terminalBody)
 	if err != nil {
 		return GuarantorCloseCoverageResult{}, fmt.Errorf("compute terminal exposure disposition: %w", err)
@@ -503,12 +531,28 @@ func (coordinator *GuarantorProviderCoordinator) CloseCoverage(ctx context.Conte
 	if err != nil {
 		return GuarantorCloseCoverageResult{}, fmt.Errorf("encode exposure-release request: %w", err)
 	}
-	releaseFields := map[string]commerce.SemanticValue{"owner_id": commerce.ID(coordinator.OwnerID), "agent_id": commerce.ID(coordinator.AgentID),
-		"reservation_id": commerce.Digest32(position.Record.ReservationID), "target_revision": commerce.U64(portfolioRevision + 1),
-		"terminal_evidence_set_digest": commerce.Digest32(terminalSetDigest)}
-	releaseAction, err := commerce.BuildAuthorizedAction(coordinator.OwnerID, coordinator.AgentID, "portfolio.release", releaseFields,
-		canonicalRelease, fence, coordinator.PolicyRevision, coordinator.MandateDigest, "", terminalSetDigest,
-		minUint64(guarantorClosureActionDeadline(frozen), fence.Body.ExpiresAtUnix))
+	releaseFields := map[string]commerce.SemanticValue{
+		"owner_id": commerce.ID(coordinator.OwnerID),
+		"agent_id": commerce.ID(coordinator.AgentID),
+		"reservation_id": commerce.Digest32(
+			position.Record.ReservationID,
+		),
+		"target_revision":              commerce.U64(portfolioRevision + 1),
+		"terminal_evidence_set_digest": commerce.Digest32(terminalSetDigest),
+	}
+	releaseAction, err := commerce.BuildAuthorizedAction(
+		coordinator.OwnerID,
+		coordinator.AgentID,
+		"portfolio.release",
+		releaseFields,
+		canonicalRelease,
+		fence,
+		coordinator.PolicyRevision,
+		coordinator.MandateDigest,
+		"",
+		terminalSetDigest,
+		fence.Body.ExpiresAtUnix,
+	)
 	if err == nil {
 		releaseAction, err = coordinator.Authority.SignAction(releaseAction, fence)
 	}
@@ -586,13 +630,32 @@ func (coordinator *GuarantorProviderCoordinator) CloseCoverage(ctx context.Conte
 	if err != nil {
 		return GuarantorCloseCoverageResult{}, fmt.Errorf("encode coverage-resolution request: %w", err)
 	}
-	resolutionFields := map[string]commerce.SemanticValue{"owner_id": commerce.ID(coordinator.OwnerID), "agent_id": commerce.ID(coordinator.AgentID),
-		"agreement_body_digest": commerce.Digest32(agreementDigest), "obligation_id": commerce.ID(position.Record.CoverageObligationID),
-		"expected_state_revision": commerce.U64(releasePending.Record.CoverageRevision), "target_state": commerce.State(targetTerminalState),
-		"evidence_set_digest": commerce.Digest32(releaseReceiptDigest)}
-	resolutionAction, err := commerce.BuildAuthorizedAction(coordinator.OwnerID, coordinator.AgentID, "conditional.obligation.transition",
-		resolutionFields, canonicalResolution, fence, coordinator.PolicyRevision, coordinator.MandateDigest, "", releaseReceiptDigest,
-		minUint64(guarantorClosureActionDeadline(frozen), fence.Body.ExpiresAtUnix))
+	resolutionFields := map[string]commerce.SemanticValue{
+		"owner_id": commerce.ID(coordinator.OwnerID),
+		"agent_id": commerce.ID(coordinator.AgentID),
+		"agreement_body_digest": commerce.Digest32(
+			agreementDigest,
+		),
+		"obligation_id": commerce.ID(position.Record.CoverageObligationID),
+		"expected_state_revision": commerce.U64(
+			releasePending.Record.CoverageRevision,
+		),
+		"target_state":        commerce.State(targetTerminalState),
+		"evidence_set_digest": commerce.Digest32(releaseReceiptDigest),
+	}
+	resolutionAction, err := commerce.BuildAuthorizedAction(
+		coordinator.OwnerID,
+		coordinator.AgentID,
+		"conditional.obligation.transition",
+		resolutionFields,
+		canonicalResolution,
+		fence,
+		coordinator.PolicyRevision,
+		coordinator.MandateDigest,
+		"",
+		releaseReceiptDigest,
+		fence.Body.ExpiresAtUnix,
+	)
 	if err == nil {
 		resolutionAction, err = coordinator.Authority.SignAction(resolutionAction, fence)
 	}

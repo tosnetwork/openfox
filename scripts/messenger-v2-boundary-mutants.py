@@ -76,6 +76,24 @@ CONTROLS = [
         "TestChannelRefusesExternalCarrierBeforePolling",
         "external carriage was started",
     ),
+    (
+        "expired-offer-release",
+        "pkg/earning/guarantor_provider.go",
+        'releaseBytes, fence, coordinator.PolicyRevision, coordinator.MandateDigest, "", nonAcceptanceDigest,\n\t\t\tfence.Body.ExpiresAtUnix)',
+        'releaseBytes, fence, coordinator.PolicyRevision, coordinator.MandateDigest, "", nonAcceptanceDigest,\n\t\t\tminUint64(input.Offer.ExposureAdmissionReceipt.Body.ExpiresAtUnix, fence.Body.ExpiresAtUnix))',
+        "./pkg/earning",
+        "TestGuarantorProviderIssuesReservedOfferAndLinearizesAcceptance",
+        "portfolio release action is not authorized",
+    ),
+    (
+        "expired-offer-release-resume",
+        "pkg/earning/guarantor_provider.go",
+        "plan.Action.MandateDigest, plan.Action.ApprovalDigest, plan.Action.ExpectedPriorState,\n\t\t\tfence.Body.ExpiresAtUnix)",
+        "plan.Action.MandateDigest, plan.Action.ApprovalDigest, plan.Action.ExpectedPriorState,\n\t\t\tminUint64(input.Offer.ExposureAdmissionReceipt.Body.ExpiresAtUnix, fence.Body.ExpiresAtUnix))",
+        "./pkg/earning",
+        "TestGuarantorProviderIssuesReservedOfferAndLinearizesAcceptance",
+        "portfolio release action is not authorized",
+    ),
 ]
 
 
@@ -87,7 +105,7 @@ def run(root, command, log):
         env=env,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=600 if "./pkg/earning" in command else 180,
         check=False,
     )
     log.write_text(result.stdout + result.stderr)
@@ -100,6 +118,7 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     args.logs.mkdir(parents=True, exist_ok=True)
+    baselines = set()
     for label, relative, before, after, package, test, assertion in CONTROLS:
         command = [
             "go",
@@ -111,9 +130,11 @@ def main():
             "-run",
             f"^{test}$",
         ]
-        baseline = run(root, command, args.logs / f"{label}-baseline.log")
-        if baseline.returncode != 0:
-            raise SystemExit(f"INVALID {label}: unmutated baseline failed")
+        if (package, test) not in baselines:
+            baseline = run(root, command, args.logs / f"{label}-baseline.log")
+            if baseline.returncode != 0:
+                raise SystemExit(f"INVALID {label}: unmutated baseline failed")
+            baselines.add((package, test))
         path = root / relative
         source = path.read_text()
         if source.count(before) != 1:

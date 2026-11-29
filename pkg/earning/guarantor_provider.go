@@ -1273,6 +1273,8 @@ func (coordinator *GuarantorProviderCoordinator) CloseExpiredOffer(ctx context.C
 		"tos.service.agent-guarantor-pre-acceptance-release-evidence-projection.v1",
 		projection,
 	)
+	// Releasing an expired reservation is a fresh, fenced action. The
+	// reservation expiry limits admission, not the later capacity release.
 	var plan GuarantorPreAcceptanceReleasePlan
 	if offerPosition.PreAcceptanceReleasePlan != nil {
 		plan = *offerPosition.PreAcceptanceReleasePlan
@@ -1291,7 +1293,7 @@ func (coordinator *GuarantorProviderCoordinator) CloseExpiredOffer(ctx context.C
 			"terminal_evidence_set_digest": commerce.Digest32(nonAcceptanceDigest)}
 		releaseAction, buildErr := commerce.BuildAuthorizedAction(coordinator.OwnerID, coordinator.AgentID, "portfolio.release", releaseFields,
 			releaseBytes, fence, coordinator.PolicyRevision, coordinator.MandateDigest, "", nonAcceptanceDigest,
-			minUint64(input.Offer.ExposureAdmissionReceipt.Body.ExpiresAtUnix, fence.Body.ExpiresAtUnix))
+			fence.Body.ExpiresAtUnix)
 		if buildErr == nil {
 			releaseAction, buildErr = coordinator.Authority.SignAction(releaseAction, fence)
 		}
@@ -1311,7 +1313,7 @@ func (coordinator *GuarantorProviderCoordinator) CloseExpiredOffer(ctx context.C
 		effectiveReleaseAction, err = commerce.BuildAuthorizedAction(plan.Action.OwnerID, plan.Action.AgentID,
 			plan.Action.ActionKind, plan.Fields, plan.CanonicalRequest, fence, plan.Action.PolicyRevision,
 			plan.Action.MandateDigest, plan.Action.ApprovalDigest, plan.Action.ExpectedPriorState,
-			minUint64(input.Offer.ExposureAdmissionReceipt.Body.ExpiresAtUnix, fence.Body.ExpiresAtUnix))
+			fence.Body.ExpiresAtUnix)
 		if err == nil {
 			effectiveReleaseAction, err = coordinator.Authority.SignAction(effectiveReleaseAction, fence)
 		}

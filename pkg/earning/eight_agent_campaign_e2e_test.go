@@ -466,9 +466,8 @@ func validateCampaignValidatorDelegationWithRequirement(raw []byte, manifestRaw 
 		selection.ValidatorSetMain > selection.ValidatorSetTotal ||
 		selection.SelectedWeight == 0 || selection.ValidatorSetTotalWeight == 0 ||
 		selection.SelectedWeight > selection.ValidatorSetTotalWeight ||
-		!campaignRawHash(selection.ValidatorPublicKey) ||
 		!campaignRawHash(selection.ValidatorADNLID) ||
-		selection.SelectedADNLID != selection.ValidatorADNLID {
+		!selection.matchesCommitteeIdentity(evidence.PoolAddress) {
 		return nil, errors.New("validator delegation ConfigParam 34 selection proof is invalid")
 	}
 	poolConfig, rewardEvidence := evidence.PoolConfig, evidence.RewardEvidence
@@ -1358,17 +1357,31 @@ type nominatorPoolConfigEvidence struct {
 }
 
 type nominatorValidatorSelectionEvidence struct {
-	SelectionStatus         string `json:"selection_status"`
-	ElectionID              uint64 `json:"election_id"`
-	ValidatorPublicKey      string `json:"validator_public_key"`
-	ValidatorADNLID         string `json:"validator_adnl_id"`
-	SelectedADNLID          string `json:"selected_adnl_id"`
-	SelectedWeight          uint64 `json:"selected_weight"`
-	ValidatorSetUtimeSince  uint64 `json:"validator_set_utime_since"`
-	ValidatorSetUtimeUntil  uint64 `json:"validator_set_utime_until"`
-	ValidatorSetTotal       uint64 `json:"validator_set_total"`
-	ValidatorSetMain        uint64 `json:"validator_set_main"`
-	ValidatorSetTotalWeight uint64 `json:"validator_set_total_weight"`
+	SelectionStatus         string   `json:"selection_status"`
+	ElectionID              uint64   `json:"election_id"`
+	ValidatorPublicKey      string   `json:"validator_public_key,omitempty"`
+	ValidatorADNLID         string   `json:"validator_adnl_id"`
+	SelectedADNLID          string   `json:"selected_adnl_id,omitempty"`
+	PoolValidatorID         string   `json:"pool_validator_id,omitempty"`
+	SelectedPair            []string `json:"selected_pair,omitempty"`
+	SelectedWeight          uint64   `json:"selected_weight"`
+	ValidatorSetUtimeSince  uint64   `json:"validator_set_utime_since"`
+	ValidatorSetUtimeUntil  uint64   `json:"validator_set_utime_until"`
+	ValidatorSetTotal       uint64   `json:"validator_set_total"`
+	ValidatorSetMain        uint64   `json:"validator_set_main"`
+	ValidatorSetTotalWeight uint64   `json:"validator_set_total_weight"`
+}
+
+func (selection nominatorValidatorSelectionEvidence) matchesCommitteeIdentity(poolAddress string) bool {
+	if selection.PoolValidatorID == "" && selection.SelectedPair == nil {
+		return campaignRawHash(selection.ValidatorPublicKey) &&
+			selection.SelectedADNLID == selection.ValidatorADNLID
+	}
+	return campaignRawHash(selection.PoolValidatorID) &&
+		selection.PoolValidatorID == strings.TrimPrefix(poolAddress, "-1:") &&
+		len(selection.SelectedPair) == 2 &&
+		selection.SelectedPair[0] == selection.PoolValidatorID &&
+		selection.SelectedPair[1] == selection.ValidatorADNLID
 }
 
 type nominatorRewardDistributionEvidence struct {
@@ -3409,6 +3422,61 @@ func TestCampaignRound5ValidatorDelegationRequiresSameGenesisCampaignWallets(t *
 		sidecarRaw, manifestRaw, manifest, requirement, "round4-fixture",
 	); err == nil {
 		t.Fatal("Round 4 proxy/different-genesis evidence was accepted for Round 5")
+	}
+}
+
+func TestCampaignRound5ValidatorDelegationAcceptsPQCommitteeSelection(t *testing.T) {
+	manifest, manifestRaw, raw, requirement := campaignRound5ValidatorDelegationFixture(t)
+	var document map[string]any
+	if err := json.Unmarshal(raw, &document); err != nil {
+		t.Fatal(err)
+	}
+	selection := document["validator_selection"].(map[string]any)
+	poolID := strings.TrimPrefix(document["pool_address"].(string), "-1:")
+	adnlID := selection["validator_adnl_id"].(string)
+	delete(selection, "validator_public_key")
+	delete(selection, "selected_adnl_id")
+	selection["pool_validator_id"] = poolID
+	selection["selected_pair"] = []string{poolID, adnlID}
+	verify := func() error {
+		encoded, err := json.Marshal(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = validateCampaignValidatorDelegationWithRequirement(
+			encoded, manifestRaw, manifest, requirement, "round5-fixture",
+		)
+		return err
+	}
+	if err := verify(); err != nil {
+		t.Fatalf("PQ committee evidence was refused: %v", err)
+	}
+	for _, test := range []struct {
+		name   string
+		fields map[string]any
+	}{
+		{"unrelated-pool", map[string]any{
+			"pool_validator_id": strings.Repeat("c", 64),
+			"selected_pair":     []string{strings.Repeat("c", 64), adnlID},
+		}},
+		{"wrong-selected-pool", map[string]any{"selected_pair": []string{strings.Repeat("c", 64), adnlID}}},
+		{"wrong-selected-adnl", map[string]any{"selected_pair": []string{poolID, strings.Repeat("d", 64)}}},
+		{"overlong-selected-pair", map[string]any{"selected_pair": []string{poolID, adnlID, adnlID}}},
+		{"mixed-selection-formats", map[string]any{"selected_adnl_id": adnlID}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			changed := make(map[string]any, len(selection))
+			for field, value := range selection {
+				changed[field] = value
+			}
+			for field, value := range test.fields {
+				changed[field] = value
+			}
+			document["validator_selection"] = changed
+			if err := verify(); err == nil {
+				t.Fatal("invalid PQ committee evidence was accepted")
+			}
+		})
 	}
 }
 

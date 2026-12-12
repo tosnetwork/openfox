@@ -72,12 +72,23 @@ func validateCampaignValidatorEvidenceJSONShape(raw []byte) error {
 	}, nil, nil); err != nil {
 		return fmt.Errorf("pool_config: %w", err)
 	}
-	if _, err = campaignExactJSONObject(top["validator_selection"], []string{
-		"selection_status", "election_id", "validator_public_key", "validator_adnl_id", "selected_adnl_id",
+	selection, err := campaignExactJSONObject(top["validator_selection"], []string{
+		"selection_status", "election_id", "validator_adnl_id",
 		"selected_weight", "validator_set_utime_since", "validator_set_utime_until", "validator_set_total",
 		"validator_set_main", "validator_set_total_weight",
-	}, nil, nil); err != nil {
+	}, []string{"validator_public_key", "selected_adnl_id", "pool_validator_id", "selected_pair"}, nil)
+	if err != nil {
 		return fmt.Errorf("validator_selection: %w", err)
+	}
+	_, hasPublicKey := selection["validator_public_key"]
+	_, hasSelectedADNL := selection["selected_adnl_id"]
+	_, hasPoolID := selection["pool_validator_id"]
+	_, hasSelectedPair := selection["selected_pair"]
+	switch {
+	case hasPublicKey && hasSelectedADNL && !hasPoolID && !hasSelectedPair:
+	case hasPoolID && hasSelectedPair && !hasPublicKey && !hasSelectedADNL:
+	default:
+		return errors.New("validator_selection must contain one complete committee identity format")
 	}
 	if _, err = campaignExactJSONObject(top["reward_evidence"], []string{
 		"stake_amount_sent_nanotos", "effective_stake_nanotos", "reward_active_principal_at_stake_nanotos",

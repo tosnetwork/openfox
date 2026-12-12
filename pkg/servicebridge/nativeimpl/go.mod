@@ -1,9 +1,9 @@
 module github.com/tosnetwork/openfox/pkg/servicebridge/nativeimpl
 
-go 1.26.11
+go 1.26.12
 
 require (
-	github.com/tosnetwork/ai v0.0.0-20261116184845-33da984b64a3
+	github.com/tosnetwork/ai v0.0.0-20261121134417-7ec15ecd3cc6
 	github.com/tosnetwork/openfox v0.0.0
 	github.com/tosnetwork/tosutils-go v1.18.2-0.20260820143526-4d1a10d94bef
 	google.golang.org/protobuf v1.36.11
@@ -16,7 +16,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.27 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	github.com/xssnick/raptorq v1.5.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 )
 
 replace github.com/tosnetwork/openfox => ../../..
